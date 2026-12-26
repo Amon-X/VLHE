@@ -5,7 +5,7 @@
 .\"
 .\" Part of VLHE. See LICENSE for the full license text.
 .\" Classic man(7) macros only, for Corel Linux 1.2's groff.
-.TH VSOUNDD 8 "2026-10-05" "VLHE 1.1.0" "VLHE Manual"
+.TH VSOUNDD 8 "2026-10-05" "VLHE 1.2.0" "VLHE Manual"
 .SH NAME
 vsoundd \- carry VLHE's mixed sound to the real sound card
 .SH SYNOPSIS
@@ -41,6 +41,12 @@ every program's audio is resampled to it. If the card grants
 something other than was asked,
 .B vsoundd
 says so.
+.PP
+A card that will not play 16-bit stereo is refused, with a message
+saying what it offers: the mix is not converted to 8-bit or mono, and
+such a card would play noise. With the 2.2.16 drivers that is the
+Sound Blaster 1.x, 2.0 and Pro, the VIA 82C686's onboard audio and the
+Yamaha YMF7xx, which are 8-bit only.
 .PP
 If the card is busy - another program has it open - it waits up to
 10 seconds for it before giving up. It refuses to use vsound's own

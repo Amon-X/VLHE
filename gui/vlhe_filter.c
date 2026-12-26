@@ -13,6 +13,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/types.h>
+#include <sys/stat.h>
 
 #include <gtk/gtk.h>
 
@@ -271,4 +273,100 @@ vlhe_filesel_fit(GtkWidget *filesel)
     if (GTK_FILE_SELECTION(filesel)->history_pulldown != NULL)
         gtk_widget_set_usize(GTK_FILE_SELECTION(filesel)->history_pulldown,
                              250, -1);
+}
+
+/*
+ * ONE DOT FOLDER, LISTED - see vlhe_filter.h. The state rides on the
+ * dialog like the filter's, and the timeout goes with it.
+ */
+#define DOTDIR_KEY "vlhe-dotdir"
+
+struct dotdir_state {
+    GtkFileSelection *fs;
+    char  row[64];              /* ".vlhe/", as GTK writes a folder   */
+    char  name[64];             /* ".vlhe"                            */
+    char  dir[512];             /* the folder last seen listed        */
+    int   has;                  /* it holds `name'                    */
+    guint tag;                  /* the timeout                        */
+};
+
+static void
+dotdir_free(gpointer data)
+{
+    struct dotdir_state *d = (struct dotdir_state *) data;
+
+    if (d->tag != 0)
+        gtk_timeout_remove(d->tag);
+    g_free(d);
+}
+
+static gint
+dotdir_tick(gpointer data)
+{
+    struct dotdir_state *d = (struct dotdir_state *) data;
+    GtkFileSelection *fs = d->fs;
+    GtkCList *list;
+    gchar *lab = NULL, *text;
+    const char *dir;
+    gchar *row[1];
+    int r;
+
+    if (fs == NULL || !GTK_IS_FILE_SELECTION(fs) || fs->dir_list == NULL
+        || fs->selection_text == NULL)
+        return TRUE;
+
+    /* THE FOLDER LISTED: "Selection: /path/" - GTK writes it only when
+     * it fills the lists, so it names what is shown, not what is being
+     * typed. From the first slash, so a translated prefix does not
+     * matter. */
+    gtk_label_get(GTK_LABEL(fs->selection_text), &lab);
+    if (lab == NULL || (dir = strchr(lab, '/')) == NULL)
+        return TRUE;
+    if (strcmp(dir, d->dir) != 0) {
+        char path[640];
+        struct stat sb;
+
+        strncpy(d->dir, dir, sizeof d->dir - 1);
+        d->dir[sizeof d->dir - 1] = '\0';
+        sprintf(path, "%.512s%s%.64s", d->dir,
+                d->dir[strlen(d->dir) - 1] == '/' ? "" : "/", d->name);
+        d->has = stat(path, &sb) == 0 && S_ISDIR(sb.st_mode);
+    }
+    if (!d->has)
+        return TRUE;
+
+    /* ALREADY THERE - typed `.v...' lists dot names itself, and every
+     * tick after the first. */
+    list = GTK_CLIST(fs->dir_list);
+    for (r = 0; r < list->rows; r++)
+        if (gtk_clist_get_text(list, r, 0, &text) && text != NULL
+            && strcmp(text, d->row) == 0)
+            return TRUE;
+
+    /* AFTER ./ AND ../, which GTK puts first. */
+    row[0] = d->row;
+    if (list->rows >= 2)
+        gtk_clist_insert(list, 2, row);
+    else
+        gtk_clist_append(list, row);
+    return TRUE;
+}
+
+void
+vlhe_filesel_show_dotdir(GtkWidget *filesel, const char *name)
+{
+    struct dotdir_state *d;
+
+    if (filesel == NULL || name == NULL || name[0] != '.'
+        || strlen(name) > 60)
+        return;
+    d = g_malloc(sizeof *d);
+    memset(d, 0, sizeof *d);
+    d->fs = GTK_FILE_SELECTION(filesel);
+    strcpy(d->name, name);
+    sprintf(d->row, "%s/", name);
+    d->tag = gtk_timeout_add(250, dotdir_tick, d);
+    gtk_object_set_data_full(GTK_OBJECT(filesel), DOTDIR_KEY, d,
+                             dotdir_free);
+    (void)dotdir_tick(d);
 }

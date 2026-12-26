@@ -777,6 +777,22 @@ vsound_dev_mix_once(void)
     }
 
     /*
+     * WHOLE FRAMES ONLY - 2026-10-15. The deficit and the room are
+     * byte counts with no frame alignment, and the mixer produces whole
+     * frames, so a want of 1766 at 4 bytes a frame came back as 1764
+     * and the xrun test below fired on EVERY tick: the Tyan's traces
+     * read xruns rising by one per tick through runs that kept up
+     * (tests/logs/2026-10-15-tyan-test-ta56ed5c8/RUN.txt). Rounded down,
+     * so the count means a channel really could not fill the pass.
+     */
+    if (vsound_dev.mix_rate > 0) {
+        int frame = vsound_dev_bps(&vsound_dev) / vsound_dev.mix_rate;
+
+        if (frame > 1)
+            want -= want % frame;
+    }
+
+    /*
      * THE MIX RUNS WITH INTERRUPTS ON. Review finding 4.
      *
      * Everything above decides HOW MUCH - the clock, the room, the

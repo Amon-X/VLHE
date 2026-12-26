@@ -34,6 +34,9 @@
 #     removed in the postrm; /dev/vdiscctl's misc minor is the kernel's
 #     choice at insmod, so the load makes that one
 #   - the daemons' `vlhe' account (vlhe-account)
+#   - `vlhe login' at every login (vlhe-login-hook: a marked line in
+#     /etc/X11/Xsession and /etc/profile, placed by the postinst and
+#     taken out by the prerm on remove) - design/58 2b
 #   - /dev/dsp never touched at install - it is per-session
 #   - /etc/vlhe.conf not shipped, so an upgrade leaves it as it is;
 #     purge removes it
@@ -159,6 +162,9 @@ if [ "$1" = configure ]; then
     sh /usr/share/vlhe/vlhe-account || echo "vlhe: no vlhe account - the daemons will run as root"
     # S60 in rcS.d, K40 in rc0.d, rc1.d (single user) and rc6.d.
     update-rc.d vlhe start 60 S . stop 40 0 1 6 . >/dev/null
+    # THE LOGIN HOOK: each user's own settings reach the daemons as
+    # they log in. Idempotent; it edits only its own marked lines.
+    sh /usr/share/vlhe/vlhe-login-hook install /usr/bin || echo "vlhe: the login hook was not placed - see /usr/share/vlhe/vlhe-login-hook"
     if [ -f /var/lib/vlhe/stopped-for-upgrade ]; then
         rm -f /var/lib/vlhe/stopped-for-upgrade
         echo "VLHE was stopped for the upgrade. Load it again from the"
@@ -201,6 +207,9 @@ set -e
 case "$1" in
     remove)
         [ -x /etc/init.d/vlhe ] && { /etc/init.d/vlhe stop || true; }
+        # The login hook's lines, while the script that knows them is
+        # still here (postrm runs after the files have gone).
+        [ -f /usr/share/vlhe/vlhe-login-hook ] && { sh /usr/share/vlhe/vlhe-login-hook remove /usr/bin >/dev/null || true; }
         ;;
     upgrade)
         if [ -x /etc/init.d/vlhe ] &&

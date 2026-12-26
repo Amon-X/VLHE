@@ -115,13 +115,36 @@ usage(void)
 static dev_t g_vs_rdev;
 static int   g_vs_rdev_known;
 
+/* THE CARD ANSWERED SOMETHING OTHER THAN 16-BIT STEREO - set by
+ * open_card(), so the caller does not then call the failure a missing
+ * driver, and said once rather than on every reclaim tick. */
+static int   g_card_refused;
+static int   g_card_refused_said;
+
+/* A sample format as a reader would say it. */
+static const char *
+fmt_words(int fmt)
+{
+    switch (fmt) {
+    case AFMT_U8:
+    case AFMT_S8:       return "8-bit";
+    case AFMT_S16_LE:   return "16-bit";
+    case AFMT_S16_BE:   return "16-bit big-endian";
+    case AFMT_MU_LAW:   return "mu-law";
+    case AFMT_A_LAW:    return "A-law";
+    default:            return "an unknown format";
+    }
+}
+
 static int
 open_card(const char *dev, int *frag_out, int quiet, int want_rate,
           int *rate_out, int say_error)
 {
     audio_buf_info bi;
     struct stat st;
-    int fd, v;
+    int fd, v, got_fmt, got_ch, refuse;
+
+    g_card_refused = 0;         /* about THIS attempt only */
 
     /*
      * NOT VSOUND ITSELF - design/54 D04, 2026-10-04 (design/36 row 66).
@@ -158,15 +181,68 @@ open_card(const char *dev, int *frag_out, int quiet, int want_rate,
      * blocking IS the flow control. */
     fcntl(fd, F_SETFL, 0);
 
+    /*
+     * A CARD THAT WILL NOT PLAY 16-BIT STEREO IS REFUSED - 2026-12-20,
+     * design/42 section 4d, design/36 row 213.
+     *
+     * The mix is S16_LE stereo and is written to the card unconverted,
+     * and these two used to print a warning and carry on - so a card
+     * that answered 8-bit or mono got 16-bit stereo frames and played
+     * NOISE, at a quarter or half speed, with two easily-missed lines
+     * in DAEMON.LOG the only sign. On 2.2.16 that is sb's SB 1.x, 2.0,
+     * 2.01 and SB Pro tables (sb1_audio_set_bits always answers 8),
+     * the VIA 82C686 and Yamaha YMF7xx drivers (both reach only their
+     * chip's SB Pro emulation) and the original PAS. Every card VLHE
+     * has run on answers 16-bit stereo, so none of them reaches this.
+     *
+     * REFUSED ONLY WHEN THE CARD ANSWERS OTHERWISE. A failed ioctl
+     * leaves `v' as asked and keeps the old warning: it says nothing
+     * about what the card can do, and refusing on it would be a new
+     * way to lose a card that works.
+     *
+     * ENXIO, as for vsound's own node above: final, so
+     * vlhe_card_open_retryable() does not spend ten seconds re-asking
+     * a card whose answer cannot change.
+     */
+    refuse = 0;
     v = AFMT_S16_LE;
-    if (ioctl(fd, SNDCTL_DSP_SETFMT, &v) < 0 || v != AFMT_S16_LE)
+    if (ioctl(fd, SNDCTL_DSP_SETFMT, &v) < 0)
         fprintf(stderr, "vsoundd: %s: format is 0x%x, wanted S16_LE\n",
                 dev, v);
+    else if (v != AFMT_S16_LE)
+        refuse = 1;
+    got_fmt = v;
 
     v = CHANNELS;
-    if (ioctl(fd, SNDCTL_DSP_CHANNELS, &v) < 0 || v != CHANNELS)
+    if (ioctl(fd, SNDCTL_DSP_CHANNELS, &v) < 0)
         fprintf(stderr, "vsoundd: %s: %d channels, wanted %d\n",
                 dev, v, CHANNELS);
+    else if (v != CHANNELS)
+        refuse = 1;
+    got_ch = v;
+
+    if (refuse) {
+        if (!g_card_refused_said) {
+            /* SHORT ENOUGH FOR THE STATUS LINE, which shows this
+             * line after "vsoundd did not start: " and before the
+             * journal's path (design/36 row 215; the user, 2026-12-25:
+             * "shorten the message a little to fit the status bar"). */
+            fprintf(stderr, "vsoundd: %s plays %s %s only - VLHE needs"
+                            " 16-bit stereo\n",
+                    dev, fmt_words(got_fmt),
+                    got_ch == 1 ? "mono" : got_ch == 2 ? "stereo"
+                                                       : "audio");
+            fprintf(stderr, "vsoundd: on this kernel the Sound Blaster"
+                            " 1.x, 2.0 and Pro, the VIA 82C686 and the"
+                            " Yamaha YMF7xx drivers are 8-bit only.\n");
+            g_card_refused_said = 1;
+        }
+        close(fd);
+        g_card_refused = 1;
+        errno = ENXIO;
+        return -1;
+    }
+    g_card_refused_said = 0;    /* a later refusal is news again */
 
     /*
      * THE RATE THE CARD ACTUALLY GRANTS, REPORTED TO THE CALLER.
@@ -330,6 +406,8 @@ main(int argc, char **argv)
      * costs a reacquisition risk that only an affected card repays.
      */
     int release = 0, said_lost = 0, reclaim = 0, had_client = 0;
+    int card_idle_reset = 0;    /* the card has been reset since audio
+                                 * last flowed - once per idle stretch */
     int reclaim_errno = 0;   /* errno of the last failed reacquire */
     unsigned long releases = 0, reacquires = 0;
     /* Ticks of failed reacquisition before saying so. At ~100 a
@@ -507,7 +585,10 @@ main(int argc, char **argv)
          * were stale - the card is whatever -d names, PCI cards never
          * appear in /proc/sound, and VLHE loads no card driver at all,
          * only vsound. */
-        if (errno == ENODEV || errno == ENXIO || errno == ENOENT)
+        /* Not when the card was REFUSED - it is there, and open_card()
+         * has said why it is not used (design/36 row 213). */
+        if (!g_card_refused
+            && (errno == ENODEV || errno == ENXIO || errno == ENOENT))
             fprintf(stderr, "vsoundd: %s: no sound card driver is loaded"
                             " behind it.\n", carddev);
 
@@ -693,6 +774,9 @@ main(int argc, char **argv)
             fprintf(stderr, "vsoundd: read: %s\n", strerror(errno));
             break;
         }
+        if (n > 0)
+            card_idle_reset = 0;    /* audio again: the next idle resets anew */
+
         if (n == 0) {
             /*
              * THE IDLE ACK - 2026-09-30. The kernel returns 0 from
@@ -708,7 +792,7 @@ main(int argc, char **argv)
              */
             if (cardfd >= 0) {
                 count_info icinfo;
-                int iodelay;
+                int iodelay, iraw;
                 struct vsound_ack iack;
 
                 memset(&iack, 0, sizeof iack);
@@ -718,13 +802,69 @@ main(int argc, char **argv)
                     iack.played = (__u32) (unsigned int) icinfo.bytes;
                     iack.flags |= VSOUND_ACK_PLAYED;
                 }
-                if (ioctl(cardfd, SNDCTL_DSP_GETODELAY, &iodelay) == 0
-                    && iodelay >= 0) {
-                    iack.odelay = (__u32) iodelay;
+                iraw = 0;
+                if (ioctl(cardfd, SNDCTL_DSP_GETODELAY, &iodelay) == 0) {
+                    /* A NEGATIVE DELAY IS A DRAINED CARD - design/36 row
+                     * 193, 2026-10-09. es1370's GETODELAY returns
+                     * dma_dac2.count, which es1370_update_ptr() leaves at
+                     * or below zero when the DAC runs dry, until the next
+                     * write. This test was `>= 0', so on that card the
+                     * flag below was never set once the stream had
+                     * drained and the reset never ran (ten stops on the
+                     * Red Hat guest, no reset line). Read as 0, which is
+                     * what it means; the raw value is said in the reset's
+                     * line. */
+                    iraw = iodelay;
+                    iack.odelay = (__u32) (iodelay > 0 ? iodelay : 0);
                     iack.flags |= VSOUND_ACK_ODELAY;
                 }
                 if (iack.flags != 0)
                     ioctl(vsfd, VSOUND_IOC_ACK, &iack);
+
+                /*
+                 * THE CARD IS RESET ONCE THE STREAM HAS FULLY DRAINED -
+                 * design/36 row 96's part 2, back on 2026-10-08 after
+                 * the Red Hat 6 guest (an emulated es1370) played "a bit
+                 * of audio" when vmidid was restarted some seconds after
+                 * a CD stop. The trace showed our side clean - the last
+                 * tick drained, the pump idle - so what replayed was the
+                 * card's ring: on an underrun OSS/Free's es1370/es1371
+                 * disable the DAC and leave the ring holding the old
+                 * audio, and what the hardware (or an emulator) does
+                 * when the DAC is enabled again is the card's business.
+                 *
+                 * SO NOTHING IS LEFT FOR IT TO REPLAY. When nothing is
+                 * open, nothing is mixed and the card reports nothing
+                 * queued, SNDCTL_DSP_RESET stops the DAC and zeroes the
+                 * driver's pointers, and SNDCTL_DSP_SPEED at the same
+                 * rate marks the buffer unprogrammed (es1370.c:1413),
+                 * so the next write re-programs it from the start and
+                 * clears it (prog_dmabuf's memset). Once per idle
+                 * stretch; the kernel's ack clamps a restarted played
+                 * count to what is outstanding - zero here - so the
+                 * accounting is untouched.
+                 *
+                 * "THE CARD REPORTS NOTHING QUEUED" INCLUDES A NEGATIVE
+                 * DELAY (above) - without that, es1370, the very card
+                 * this was written for, never qualified (2026-10-09).
+                 */
+                if (!card_idle_reset
+                    && (iack.flags & VSOUND_ACK_ODELAY) && iack.odelay == 0
+                    && ioctl(vsfd, VSOUND_IOC_STAT, &st) == 0
+                    && st.nbusy == 0 && st.hard_ready == 0
+                    && st.outstanding == 0) {
+                    int v = card_rate;
+
+                    if (ioctl(cardfd, SNDCTL_DSP_RESET, 0) == 0) {
+                        if (v > 0)
+                            (void) ioctl(cardfd, SNDCTL_DSP_SPEED, &v);
+                        if (!quiet)
+                            fprintf(stderr, "vsoundd: idle - %s reset (the card"
+                                            " said %d queued), nothing left for"
+                                            " it to replay\n", carddev, iraw);
+                    }
+                    card_idle_reset = 1;
+                }
             }
             /*
              * DESIGN B - release the card when the last client goes,
@@ -926,7 +1066,10 @@ main(int argc, char **argv)
                                 " Audio is silent until it is"
                                 " available.\n", carddev,
                         strerror(reclaim_errno));
-                if (reclaim_errno == ENOENT)
+                if (g_card_refused)
+                    fprintf(stderr, "vsoundd: it no longer plays 16-bit"
+                                    " stereo - see the line above.\n");
+                else if (reclaim_errno == ENOENT)
                     fprintf(stderr, "vsoundd: the node is GONE - the"
                                     " card driver was probably"
                                     " unloaded, or never created"
@@ -1034,9 +1177,12 @@ main(int argc, char **argv)
          * keeping `u_int64_t total, prev_total' (`buffer.h:49') and
          * working only in differences, which is what we do.
          *
-         * GETODELAY's test below STAYS. That one is a queue depth, a
-         * small positive number by nature, and a negative one is a
-         * driver fault rather than a wrap.
+         * GETODELAY's IS A QUEUE DEPTH, a small positive number by
+         * nature - and a negative one, which this used to discard as a
+         * driver fault, is es1370's way of saying the card has run dry
+         * (es1370_update_ptr() leaves dma_dac2.count at or below zero
+         * at an underrun). Read as 0 since 2026-10-09, design/36 row
+         * 193: nothing is queued, and that is what the ack should say.
          */
         memset(&ack, 0, sizeof ack);
         ack.written   = (__u32) written;
@@ -1048,9 +1194,8 @@ main(int argc, char **argv)
                 ack.played = (__u32) (unsigned int) cinfo.bytes;
                 ack.flags |= VSOUND_ACK_PLAYED;
             }
-            if (ioctl(cardfd, SNDCTL_DSP_GETODELAY, &odelay) == 0
-                && odelay >= 0) {
-                ack.odelay = (__u32) odelay;
+            if (ioctl(cardfd, SNDCTL_DSP_GETODELAY, &odelay) == 0) {
+                ack.odelay = (__u32) (odelay > 0 ? odelay : 0);
                 ack.flags |= VSOUND_ACK_ODELAY;
             }
         } else {

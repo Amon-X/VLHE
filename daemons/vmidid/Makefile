@@ -138,9 +138,15 @@ $(O)/vmidid_ctl.o: ../../lib/vmidid_ctl.c ../../include/vmidid_ctl.h
 # autovoice.o - automatic voice reduction, design/21 section 16. The
 # daemon's alone: smf2wav does not link it, so an offline render stays
 # reproducible (the design's own condition).
-$(B)/vmidid: $(O)/vmidid.o $(O)/render.o $(O)/effects.o $(O)/autovoice.o $(O)/vlhe_status.o $(O)/vmidid_ctl.o $(SF2OBJS)
+$(B)/vmidid: $(O)/vmidid.o $(O)/render.o $(O)/effects.o $(O)/autovoice.o $(O)/vmidid_args.o $(O)/vlhe_status.o $(O)/vmidid_ctl.o $(SF2OBJS)
 	$(CC) $(LDFLAGS) -o $@ $(O)/vmidid.o $(O)/render.o $(O)/effects.o $(O)/autovoice.o \
-	    $(O)/vlhe_status.o $(O)/vmidid_ctl.o $(SF2OBJS) $(LIBS)
+	    $(O)/vmidid_args.o $(O)/vlhe_status.o $(O)/vmidid_ctl.o $(SF2OBJS) $(LIBS)
+
+# vmidid_args.o - the argument list a font switch re-executes with,
+# the live settings carried over (2026-10-17). Its own file so the host
+# test links it alone.
+$(O)/vmidid_args.o: vmidid_args.c vmidid_args.h
+	$(CC) $(CFLAGS) -c -o $@ vmidid_args.c
 
 $(O)/sf2/%.o: sf2/%.c
 	$(CC) $(CFLAGS) -c -o $@ $<
@@ -176,8 +182,11 @@ $(O)/%.o: %.c
 # the daemon that ships - design/20 section 2 found the old blocktime
 # figure was an -O3 build's. Per-second lines give cost against
 # voices sounding and the filter's share; the summary is blocktime's.
-$(B)/synthcost: $(VTESTS)/synthcost.c $(OBJS) $(SF2OBJS) render.h smf.h
-	$(CC) $(CFLAGS) -I. $(LDFLAGS) -o $@ $(VTESTS)/synthcost.c $(OBJS) $(SF2OBJS) $(LIBS)
+# IN THIS DIRECTORY SINCE 2026-10-08, not $(VTESTS): it SHIPS now -
+# `vlhe measure' runs it (design/54 G25) - and a source tarball packs
+# vlhe/ alone, so a build from one failed to find it the first time.
+$(B)/synthcost: synthcost.c $(OBJS) $(SF2OBJS) render.h smf.h
+	$(CC) $(CFLAGS) -I. $(LDFLAGS) -o $@ synthcost.c $(OBJS) $(SF2OBJS) $(LIBS)
 
 # blocktime is KEPT AS IT WAS for the 2026-09-04 Acer record, built
 # exactly as its own header says (-O3, its flags), so that number can

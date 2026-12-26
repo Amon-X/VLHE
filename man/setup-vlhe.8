@@ -5,7 +5,7 @@
 .\"
 .\" Part of VLHE. See LICENSE for the full license text.
 .\" Classic man(7) macros only, for Corel Linux 1.2's groff.
-.TH SETUP-VLHE 8 "2026-10-05" "VLHE 1.1.0" "VLHE Manual"
+.TH SETUP-VLHE 8 "2026-10-05" "VLHE 1.2.0" "VLHE Manual"
 .SH NAME
 setup-vlhe \- set the machine's VLHE settings from a menu
 .SH SYNOPSIS
@@ -27,14 +27,36 @@ or reboot.
 .PP
 It is normally run as root, directly or as
 .BR "vlhe setup" .
+Anyone else may run it too: then it saves a
+.I draft
+of the machine's settings,
+.IR ~/.vlhe/vlhe-draft.conf
+(or
+.I vlhe-draft.conf
+in a portable folder), starting from that draft if there is one and
+from
+.I /etc/vlhe.conf
+if not. The menu says so at the top. A draft is not the machine's
+configuration until root brings it in with
+.BR "Load settings from a file" .
+It is the same file the control centre saves for an ordinary user.
 It is a plain
 .B /bin/sh
 script and needs no X server.
 .PP
-The main menu has eight rows: an Enable row and a Settings submenu for
+The main menu has nine rows: an Enable row and a Settings submenu for
 each of the three parts of VLHE - Enable Sound Module and Sound
 Settings, Enable MIDI and Midi Settings, Enable CD and CD Settings -
-then the Debugging and Advanced submenus. The Enable rows say whether
+then the Debugging and Advanced submenus, and
+.BR "Load settings from a file" ,
+which asks for a file's name and reads the machine settings in it
+into the menu - an ordinary user's draft, or a saved configuration -
+without writing anything until
+.BR s .
+It does not look through users' folders: name the file. A name
+starting
+.BI ~ NAME /
+is that user's home folder. The Enable rows say whether
 that part is loaded at boot. The submenus carry the control centre's
 page names, and their settings use the control centre's wording.
 .PP
@@ -159,6 +181,21 @@ Chorus
 .TP
 Modulation envelope
 [Midi Settings] ModEnv
+.TP
+Measure this machine
+not a setting: runs
+.BR vlhe (1)'s
+.B measure
+- the synth timed on VLHE's benchmark font, seconds, nothing played.
+Enter measures;
+.B c
+measures and then checks the answer on a 23-second test piece with the
+General MIDI font set above (offered only when one is set);
+.B b
+goes back. It says how many notes at once, at which sample rate and
+with or without reverb and chorus this machine keeps up with, and
+offers to set Sample rate, Maximum voices, Reverb and Chorus to that;
+the menu then shows what was measured and whether it was set
 .PD
 .PP
 The two font settings open a list of the SoundFonts found in your own
@@ -235,6 +272,11 @@ Print a usage message and exit.
 .I /etc/vlhe.conf
 The file written. The previous version is kept as
 .IR /etc/vlhe.conf.old .
+.TP
+.I ~/.vlhe/vlhe-draft.conf
+What an ordinary user saves: a draft of the machine's settings, for
+root to load. The previous draft is kept as
+.IR vlhe-draft.conf.old .
 .TP
 .I /etc/vlhe/defaults.conf
 The installation defaults. Written once, the first time settings are

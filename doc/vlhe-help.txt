@@ -1,7 +1,7 @@
 VLHE CONTROL CENTRE - HELP
 ==========================
 
-VLHE 1.1.0. Copyright (c) 2026 Thomas Tranter. BSD 3-Clause licence;
+VLHE 1.2.0. Copyright (c) 2026 Thomas Tranter. BSD 3-Clause licence;
 see LICENSE.
 
 This is the help for vlhe.gtk, the VLHE control centre. Each section
@@ -24,8 +24,8 @@ the last action did.
 On the settings pages the buttons at the bottom are Help, OK, Apply
 and Cancel:
 
-  Apply    takes the page's changes for this session. Load, Restart
-           and Render use them straight away.
+  Apply    takes the page's changes for this session. Load, Reload,
+           Restart and Render use them straight away.
   OK       does the same and goes back to the page set as the start
            page.
   Cancel   undoes the changes on this page since the last Apply.
@@ -36,8 +36,8 @@ Apply, OK or Cancel. The sidebar marks pages whose changes are applied
 but not yet saved. Quitting with unsaved changes asks first, naming
 the pages, and offers Save & Quit, Discard & Quit or Cancel.
 
-If you press Load, Restart or Render while a page has changes not yet
-applied, the control centre asks whether to apply them first.
+If you press Load, Reload, Restart or Render while a page has changes
+not yet applied, the control centre asks whether to apply them first.
 
 The Status and CD+G Viewer pages show the machine rather than
 settings, and have no OK, Apply or Cancel.
@@ -151,14 +151,25 @@ running. Each row has buttons for that component:
 
   Load            load just this component, leaving the others as
                   they are.
-  Restart         stop and start it, when it is running. This applies
-                  its settings and frees one that has stopped
-                  responding, but breaks whatever it is playing.
+  Reload          in Load's place while the module is loaded: unload
+                  and load the module with its program, for a module
+                  in a bad state. Programs using it must be closed
+                  first; if one is still open, the module stays
+                  loaded, its program is restarted, and the line
+                  below names what holds it.
+  Restart         stop and start the program (vsoundd, vmidid or
+                  vdiscd), when it is running. Its module stays
+                  loaded and other programs keep their sound. This
+                  applies its settings and frees one that has stopped
+                  responding; what it is playing breaks for a moment.
   Apply settings  on the synth's row (vmidid), while it runs: give it
                   the applied settings now, without restarting it. A
                   new sample rate takes effect after the next pause
                   in the music long enough for the synth to let its
-                  channel go.
+                  channel go. Your SoundFonts are sent too when the
+                  synth plays others; it switches to them at that
+                  pause, keeping the other settings. Anyone may press
+                  it - it needs no root.
 
 "Include in load:" has three boxes, Sound, MIDI and CD. They choose
 what the Load Checked button below brings up. They do not change what
@@ -331,7 +342,9 @@ MIDI .sf2 file works.
 
 The lists show the SoundFonts found in the folders searched. Always
 Searched lists the built-in folders: /usr/share/sounds/sf2,
-/usr/local/share/sounds/sf2 and ~/.vlhe/sf2 (which needs no root).
+/usr/local/share/sounds/sf2 and ~/.vlhe/sf2 (which needs no root),
+and the folder the machine's default fonts are in, whatever account
+you are - so the font the synth plays at boot is always on the list.
 Also Searched lists folders you add:
 
   Add Folder...   add a folder to search. Open it, or pick a file
@@ -348,7 +361,11 @@ own. For root there is only the machine's default: root's slots show
 it and change it - whether it was set here or with the setup program
 - and the line under them says so. In an installed VLHE the synth
 reads a font as the vlhe account, so keep fonts where others can read
-them - not under /root.
+them - not under /root. When you log in, the synth switches to your
+fonts if it was playing someone else's - it restarts itself at its
+next pause - so one machine serves its users in turn, each with their
+own fonts. To switch to fonts you have just chosen without logging in
+again, press Apply settings on the Status page.
 
 
 == Midi Settings / Options ==
@@ -385,9 +402,30 @@ them - not under /root.
       to, so the synth does less work. To the SoundFont spec works
       every envelope out every sample. The two sounded the same on
       everything tested.
+  Measure this machine...
+      times the synth on this machine: 128, 64, 32 and 16 voices are held
+      for two seconds each on VLHE's own benchmark font (built to be
+      expensive - every voice resampled and filtered), nothing is
+      played, and from the cost per voice and per block it works out
+      what this machine keeps up with: 44100 Hz if it holds 64 voices
+      there, with as many as fit (64, 96, 128, 192 or 256 - never past
+      twice what was measured), else 22050 Hz with as many voices as
+      fit, and the effects off only if 16 at 22050 still falls
+      behind. Seconds on most machines. The one thing the benchmark
+      cannot see is your own font, so the box under the explanation
+      offers to confirm: the hardest 23 seconds of a dense piece
+      rendered once at the result with the General MIDI font in use
+      (a minute or more on a slow machine); if that falls behind the
+      result steps down - as far as the piece's own timing says - and
+      the piece is run again, three times at most, and it says so. Stop ends either. "Use
+      these settings" puts the recommendation into Sample rate,
+      Maximum voices, Reverb and Chorus on this page - then OK and
+      Save as usual. A machine that falls behind even at the floor is
+      told so: MIDI will drop notes there whatever is set.
 
 On a slow machine a synth that cannot keep up sounds silent or
-stutters rather than reporting an error.
+stutters rather than reporting an error. Measure this machine... is
+the way to find the settings before that happens.
 
 With the synth running, the Status page's Apply settings gives it
 the applied settings without a restart.
@@ -398,7 +436,8 @@ the applied settings without a restart.
   Sound minor:
       the device number of /dev/vmidi. 11 is the default. The six
       offered are the numbers no sound driver on this system uses.
-      Takes effect when vmidi is next loaded.
+      Takes effect when vmidi is next loaded - Reload on the vmidi
+      row of the Status page does that.
 
   Restart Synth
       if MIDI stops responding, restarting the synth gets its channel

@@ -63,6 +63,17 @@
  */
 #define VMIDID_CTL_LINE 320
 
+/*
+ * THE VERBS the daemon answers (vmidid.c, ctl_command): `ping';
+ * `set voices N', `set autovoices 0|1', `set autovoice d,e,h,s,f,t',
+ * `set gain N', `set effects N', `set bypass N', `set modenv N',
+ * `set rate N' (deferred to the next pause), `set law spec|linear',
+ * `set velfilter awe|201|204|none'; and since 2026-10-09 (design/58
+ * 2a) `set font0 PATH', `set font1 PATH|-', `set fonts apply' - the
+ * synth re-executes itself with the new fonts at its next pause - and
+ * `get fonts'. Replies begin `ok' or `err'.
+ */
+
 /* WHERE. /var/run rather than /tmp: cleared at boot, which is right
  * for a channel that means nothing without the daemon that made it.
  * VMIDID_CTL_DIR overrides, for the host test only. */

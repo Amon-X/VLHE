@@ -1,7 +1,7 @@
 VLHE - Virtual Legacy Hardware Emulation
 ========================================
 
-Version 1.1.0
+Version 1.2.0
 
 VLHE gives a Linux 2.2 machine the sound and CD hardware that period
 programs expect, in software:
@@ -66,6 +66,8 @@ From a console:
     vlhe status         what is loaded and running, and what needs
                         attention
     vlhe repair         put right what needs attention, asking first
+    vlhe measure        find the MIDI settings this machine keeps up
+                        with, by timing the synth (seconds, no font needed)
     setup-vlhe          set the machine's settings, menu-driven
 
 Point programs at:

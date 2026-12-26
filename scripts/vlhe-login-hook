@@ -1,0 +1,250 @@
+#!/bin/sh
+#
+# vlhe-login-hook - put `vlhe login' into the machine's login scripts,
+#                   or take it out again.
+#
+# Copyright (c) 2026 Thomas Tranter
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Part of VLHE. See LICENSE for the full license text.
+#
+# design/58 piece 2b, 2026-10-09. A user's own settings - their
+# SoundFonts today, their auto-load discs later - reach the running
+# daemons when they log in, through `vlhe login' run AS THAT USER. This
+# script places the one line that runs it, marked so that it can be
+# found and removed, in the two places a login passes through on Corel
+# Linux 1.2:
+#
+#   /etc/X11/Xsession   every graphical login, KDM included. Corel's is
+#                       one monolithic script with no Xsession.d; the
+#                       line goes in just before the `exec' of the
+#                       session, so the user's settings are applied as
+#                       the desktop starts.
+#   /etc/profile        every login shell (a text login, su -). Corel
+#                       has no profile.d. A graphical login that then
+#                       opens a login shell runs it twice; it is
+#                       idempotent and the second run does nothing.
+#
+# On Red Hat (an /etc/profile.d directory exists) a file of its own,
+# /etc/profile.d/vlhe.sh, is placed instead of a line in /etc/profile,
+# and the Xsession line goes in only when the Corel anchor is found.
+# Red Hat needs none: its /etc/X11/xdm/Xsession - run by gdm, kdm and
+# xdm alike - is `#!/bin/bash -login', so a graphical login reads
+# /etc/profile and /etc/profile.d too (read off the Red Hat 6.0
+# guest's own files, 2026-10-09).
+#
+# `vlhe login' NEVER FAILS A LOGIN: it exits 0 whatever it finds, and
+# the line placed here sends its output nowhere and ignores its status
+# as well, so a broken VLHE cannot keep a user out of their desktop.
+#
+# RUN AS ROOT, by `make install-boot' / `make uninstall-boot' and by the
+# package's postinst and prerm. Safe to run again: install finds its
+# own mark and leaves the file alone; remove finds nothing and says so.
+#
+#   vlhe-login-hook install [BINDIR] [ROOT]   place the lines
+#   vlhe-login-hook remove  [BINDIR] [ROOT]   take them out
+#   vlhe-login-hook status  [BINDIR] [ROOT]   say which files carry them
+#
+# BINDIR is where `vlhe' is (default /usr/bin - the package's; a source
+# build passes its own). ROOT prefixes every path, for a staged tree
+# or a test; the default is the running system. Each file edited is
+# copied once to FILE.vlhe-orig before the first edit, never again.
+#
+# Only the marked lines are ever touched. The markers:
+
+BEGIN_MARK='# VLHE-LOGIN-BEGIN'
+END_MARK='# VLHE-LOGIN-END'
+
+action=$1
+bindir=${2:-/usr/bin}
+root=$3
+
+case "$action" in
+    install|remove|status) ;;
+    *)  echo "usage: vlhe-login-hook install|remove|status [BINDIR] [ROOT]" >&2
+        exit 2 ;;
+esac
+
+vlhe="$bindir/vlhe"
+xsession="$root/etc/X11/Xsession"
+profile="$root/etc/profile"
+profiled="$root/etc/profile.d"
+rc=0
+
+# THE BLOCK. One test, one run, nothing on failure, nothing printed:
+# the user is logging in.
+block() {
+    echo "$BEGIN_MARK - the user's VLHE settings reach the running daemons (vlhe login); vlhe-login-hook remove takes this out"
+    echo "if [ -x $vlhe ]; then $vlhe login >/dev/null 2>&1 || true; fi"
+    echo "$END_MARK"
+}
+
+has_mark() {
+    [ -f "$1" ] && grep -q "^$BEGIN_MARK" "$1"
+}
+
+backup_once() {
+    [ -f "$1.vlhe-orig" ] || cp -p "$1" "$1.vlhe-orig"
+}
+
+# PUT THE BLOCK BEFORE THE LINE MATCHING $2 IN $1 - the first such line
+# only. awk, so a file with a byte above 0x7f in a comment still edits
+# (grep would say nothing - CLAUDE.md section 2). The result replaces
+# the file through a temporary beside it, so a full disk leaves the
+# original whole.
+insert_before() {
+    file=$1; pattern=$2
+    tmp="$file.vlhe-new"
+    block > "$tmp.blk" || return 1
+    awk -v blk="$tmp.blk" -v pat="$pattern" '
+        BEGIN { done = 0 }
+        {
+            if (!done && index($0, pat) == 1) {
+                while ((getline l < blk) > 0) print l
+                close(blk)
+                done = 1
+            }
+            print
+        }
+        END { exit done ? 0 : 3 }
+    ' "$file" > "$tmp"
+    st=$?
+    rm -f "$tmp.blk"
+    if [ $st -ne 0 ]; then
+        rm -f "$tmp"
+        return $st
+    fi
+    backup_once "$file" || { rm -f "$tmp"; return 1; }
+    # The original's mode and owner stay: cat into it rather than mv over it.
+    cat "$tmp" > "$file" && rm -f "$tmp"
+}
+
+append_block() {
+    file=$1
+    backup_once "$file" || return 1
+    block >> "$file"
+}
+
+# TAKE THE BLOCK OUT OF $1 - every line from a BEGIN mark to the next
+# END mark inclusive, and nothing else: remove after install gives
+# back the file byte for byte (the host test checks it).
+strip_block() {
+    file=$1
+    tmp="$file.vlhe-new"
+    awk -v b="$BEGIN_MARK" -v e="$END_MARK" '
+        {
+            if (index($0, b) == 1) { skip = 1; next }
+            if (skip) { if (index($0, e) == 1) skip = 0; next }
+            print
+        }
+    ' "$file" > "$tmp" || { rm -f "$tmp"; return 1; }
+    cat "$tmp" > "$file" && rm -f "$tmp"
+}
+
+# THE MAKEFILE'S STYLE, beside whose lines these print (the user,
+# 2026-10-09, on uninstall-boot's output): a placed file is its bare
+# path, a removal starts with "removed", an edited file is its path
+# with what was done in brackets. The unusual outcomes keep "FILE: ...".
+say() { echo "  $1"; }
+
+# ---------------------------------------------------------------- Xsession
+do_xsession() {
+    if [ ! -f "$xsession" ]; then
+        [ "$action" = status ] && say "$xsession: no such file"
+        return
+    fi
+    case "$action" in
+    status)
+        if has_mark "$xsession"; then say "$xsession: vlhe login is run"
+        else say "$xsession: not there"; fi ;;
+    install)
+        if has_mark "$xsession"; then
+            say "$xsession: already there"
+        elif grep -q '^if \[ "\$startssh" \]' "$xsession"; then
+            # Corel's: the session is exec'd in an if/else at the end.
+            if insert_before "$xsession" 'if [ "$startssh" ]'; then
+                say "$xsession (vlhe login added before the session starts)"
+            else
+                say "$xsession: could not edit it"; rc=1
+            fi
+        else
+            say "$xsession: not Corel's shape (no 'if [ \"\$startssh\" ]' line) - left alone;"
+            say "  INSTALL says how to add the line by hand"
+        fi ;;
+    remove)
+        if has_mark "$xsession"; then
+            if strip_block "$xsession"; then say "removed vlhe login from $xsession"
+            else say "$xsession: could not edit it"; rc=1; fi
+        else
+            say "$xsession: nothing to remove"
+        fi ;;
+    esac
+}
+
+# ----------------------------------------------------------------- profile
+do_profile() {
+    if [ -d "$profiled" ]; then
+        f="$profiled/vlhe.sh"
+        case "$action" in
+        status)
+            if [ -f "$f" ]; then say "$f: vlhe login is run"
+            else say "$f: not there"; fi ;;
+        install)
+            # EXECUTABLE, like Red Hat's own lang.sh and kde.sh: its
+            # /etc/profile sources a profile.d file only `if [ -x $i ]'
+            # (line 28 on the 6.0 guest). Disc 5 wrote it 0644 and no
+            # login ever ran it - an existing one of ours is put right.
+            if [ -f "$f" ]; then
+                if has_mark "$f" && [ ! -x "$f" ]; then
+                    if chmod 755 "$f"; then
+                        say "$f: made executable (profile runs only those)"
+                    else
+                        say "$f: could not make it executable"; rc=1
+                    fi
+                else
+                    say "$f: already there"
+                fi
+            elif block > "$f" && chmod 755 "$f"; then
+                say "$f"
+            else
+                say "$f: could not write it"; rc=1
+            fi ;;
+        remove)
+            if [ -f "$f" ]; then
+                if has_mark "$f" && rm -f "$f"; then say "removed $f"
+                else say "$f: not ours - left alone"; fi
+            else
+                say "$f: nothing to remove"
+            fi ;;
+        esac
+        return
+    fi
+    if [ ! -f "$profile" ]; then
+        [ "$action" = status ] && say "$profile: no such file"
+        return
+    fi
+    case "$action" in
+    status)
+        if has_mark "$profile"; then say "$profile: vlhe login is run"
+        else say "$profile: not there"; fi ;;
+    install)
+        if has_mark "$profile"; then
+            say "$profile: already there"
+        elif append_block "$profile"; then
+            say "$profile (vlhe login added at the end)"
+        else
+            say "$profile: could not edit it"; rc=1
+        fi ;;
+    remove)
+        if has_mark "$profile"; then
+            if strip_block "$profile"; then say "removed vlhe login from $profile"
+            else say "$profile: could not edit it"; rc=1; fi
+        else
+            say "$profile: nothing to remove"
+        fi ;;
+    esac
+}
+
+do_xsession
+do_profile
+exit $rc

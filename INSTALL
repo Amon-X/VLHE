@@ -167,10 +167,31 @@ On Red Hat the script also keeps /var/lock/subsys/vlhe while VLHE is
 up, because Red Hat's boot scripts stop a service at shutdown only if
 that file exists.
 
-make uninstall-boot takes them out again, and removes only links and
-a script that are VLHE's. Neither runs where the vlhe package is
-installed - the package already does this - or on a machine with
-neither layout.
+make install-boot ALSO PLACES THE LOGIN HOOK: one marked line in
+/etc/X11/Xsession (every graphical login, KDM included) and one in
+/etc/profile (every login shell), each running "vlhe login" as the
+user logging in, which sends that user's own settings - their
+SoundFonts - to the daemons already running. The synth then switches
+fonts at its next pause. Before the first edit each file is copied
+beside itself as Xsession.vlhe-orig and profile.vlhe-orig. The line
+cannot keep anyone out: vlhe login always exits 0 and the line ignores
+its output and status. On Red Hat the shell half is a file of its
+own, /etc/profile.d/vlhe.sh, and no Xsession line is needed: Red Hat's
+/etc/X11/xdm/Xsession, which gdm, kdm and xdm all run, is a bash login
+shell ("#!/bin/bash -login"), so it reads /etc/profile and with it
+/etc/profile.d at every graphical login as well. To add it
+by hand anywhere, put
+
+    if [ -x /usr/local/bin/vlhe ]; then /usr/local/bin/vlhe login >/dev/null 2>&1 || true; fi
+
+before the line that starts the session. $prefix/share/vlhe/vlhe-login-hook
+status says where the line is; install and remove do it by themselves
+(each takes the bin directory as its argument).
+
+make uninstall-boot takes them all out again, and removes only links,
+a script and marked lines that are VLHE's. Neither runs where the vlhe
+package is installed - the package already does both - or on a machine
+with neither layout.
 
 TO DO IT BY HAND, make install prints the commands for this machine at
 the end. On Corel or Debian they are:

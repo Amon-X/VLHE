@@ -46,9 +46,14 @@
 #define AUTOVOICE_H
 
 /* THE SETTINGS, their defaults and ranges. Fills are per cent of the
- * channel's ring. The ring is small (4 x 1024 bytes, ~23 ms) and vsound
- * empties it in ~10 ms ticks, so a synth that keeps up reads anywhere
- * from about half to full - hence 50, not TiMidity's 75, for draining. */
+ * channel's ring. The ring is small (4 x 1024 bytes, ~23 ms at 44100)
+ * and vsound takes from it in bites - one tick's worth, or on some cards
+ * the WHOLE RING in one pass (the Tyan's SB16, 2026-10-15) - so a single
+ * reading says little. What is judged is the PEAK fill over the last
+ * AUTOVOICE_PEAK_US (see autovoice_block): a synth that keeps up refills
+ * to near full between bites, one that cannot does not. 50 for draining
+ * is kept from when the average was judged; against the peak it means
+ * "never more than half full even at its best moment". */
 #define AUTOVOICE_NSET        6
 #define AUTOVOICE_DRAIN      50     /* reduce when the average is below
                                      * this AND falling (5..95)          */
@@ -57,7 +62,7 @@
 #define AUTOVOICE_HEALTHY    75     /* restore at or above, not falling
                                      * (10..100)                         */
 #define AUTOVOICE_SETTLE    100     /* ms after acting (20..5000)        */
-#define AUTOVOICE_FLOOR      16     /* never fewer voices (1..64). 16
+#define AUTOVOICE_FLOOR      16     /* never fewer voices (1..512). 16
                                      * since 2026-10-08 (was 8): the P1
                                      * holds 16 at 22050 with effects on
                                      * and a Pentium Pro 133 cuts to
@@ -65,6 +70,24 @@
                                      * 2026-09-10-p1-59, 2026-10-06-
                                      * 86box-redhat60-gmstriving-22050 */
 #define AUTOVOICE_TAILS       1     /* shed release tails (0 or 1)       */
+
+/* THE STEP OF A CUT - 2026-10-16 (design/21 16b). A cut aims at a share
+ * of the voices SOUNDING: AUTOVOICE_STEP_FIRST per cent for the first
+ * cut of a draining spell, AUTOVOICE_STEP_AGAIN for each further one
+ * while it still drains, AUTOVOICE_STEP_EMERG in an emergency - and
+ * takes at least AUTOVOICE_STEP_MIN voices. It aimed at "what is left
+ * after the tails" until then, which with nothing to shed is one voice:
+ * the Tyan at 11025 cut 441 -> 433 -> ... -> 423 and then stopped, 70 s
+ * at an empty buffer (tests/logs/2026-10-16-tyan-test-t5f70d9b2). */
+#define AUTOVOICE_STEP_FIRST 95
+#define AUTOVOICE_STEP_AGAIN 90
+#define AUTOVOICE_STEP_EMERG 85
+#define AUTOVOICE_STEP_MIN    4
+
+/* THE PEAK'S WINDOW: two bins of this many microseconds, the larger
+ * maximum of the current and the previous - 50 ms in all, at least two
+ * of the mixer's bites even when they come one per card fragment. */
+#define AUTOVOICE_PEAK_US 25000L
 
 typedef struct {
     /* --- the settings, in this order --------------------------- */
@@ -74,7 +97,12 @@ typedef struct {
     int  on;
     int  ceiling;       /* -p: what a restore returns to               */
     int  cur;           /* the ceiling in force                        */
-    long avg;           /* fill, averaged over ~8 blocks, thousandths  */
+    long avg;           /* the PEAK fill, smoothed over ~8 blocks,
+                         * thousandths - what every test reads          */
+    long bin_us;        /* how far into the current peak bin           */
+    long bin_max;       /* highest fill in the current bin             */
+    long prev_max;      /* ...and in the previous one                  */
+    int  spell;         /* cuts since the buffer was last above drain  */
     long win_ref;       /* the average at the start of this window     */
     long win_us;        /* how far into the window - settle_ms long    */
     int  trend;         /* -1 falling, 0 flat, +1 rising, per window   */

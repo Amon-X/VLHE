@@ -720,6 +720,8 @@ typedef struct {
     unsigned long   notes_started;
     unsigned long   notes_stolen;
     unsigned long   tails_shed;    /* render_shed_tails(), total */
+    unsigned long   pedal_shed;    /* render_shed_to(): pedal-held
+                                    * voices ended, total          */
     unsigned long   notes_unmapped;
     unsigned long   clipped;       /* samples saturated in the mix */
     /* Voice-frames rendered, and how many of them went through the
@@ -836,10 +838,19 @@ int  render_set_max_voices(render_state *r, int n);
  */
 int  render_shed_tails(render_state *r, int n);
 
-/* How many voices are sounding, and how many of those are HELD - in
- * attack, decay or sustain, or kept by the pedal - rather than in
- * their release. The difference is what render_shed_tails() may take. */
+/* How many voices are sounding, and how many of those are HELD - a key
+ * still DOWN: in attack, decay or sustain and not kept only by the pedal
+ * (2026-10-15; it counted pedal-held voices too until then). The
+ * difference is release tails AND pedal-held voices: render_shed_tails()
+ * takes only the first and returns how many; a cut's steal takes the
+ * second, pedal-only voices scoring first. */
 void render_voice_counts(const render_state *r, int *active, int *held);
+
+/* END THE VOICES SOUNDING ABOVE `limit' (after automatic voices lowered
+ * it): release tails first, then voices held only by the sustain pedal,
+ * quietest first, each over a 10 ms fade - never drums, never a key
+ * that is down. Returns how many. design/21 16b. */
+int render_shed_to(render_state *r, int limit);
 
 /*
  * GROW THE CEILING INSTEAD OF STEALING - for OFFLINE rendering only.

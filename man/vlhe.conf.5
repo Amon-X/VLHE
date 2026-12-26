@@ -9,7 +9,7 @@
 .\" The keys and defaults are vlhe/gui/vlhe_conf_template.c's, plus
 .\" the keys the control centre reads and writes that the template
 .\" does not list. Keep the two in step.
-.TH VLHE.CONF 5 "2026-10-05" "VLHE 1.1.0" "VLHE Manual"
+.TH VLHE.CONF 5 "2026-10-05" "VLHE 1.2.0" "VLHE Manual"
 .SH NAME
 vlhe.conf \- VLHE settings: the machine's, each user's, and the drive state
 .SH DESCRIPTION
@@ -217,6 +217,11 @@ none gets the machine's,
 .B DefaultFont0
 and
 .BR DefaultFont1 .
+Root has no fonts of its own: in root's file these two keys are
+ignored and dropped on the next save, because root's fonts
+.I are
+the machine's - root choosing a font sets
+.BR DefaultFont0 .
 .TP
 .BR DefaultFont0 ", " DefaultFont1 " (default empty)"
 The machine's SoundFonts, in

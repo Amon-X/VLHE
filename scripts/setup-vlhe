@@ -117,7 +117,7 @@ if [ "`id -u`" = 0 ]; then
           VLHE_PROC_DEVICES VLHE_PROC_MODULES || true
 fi
 
-VERSION="1.1.0"   # MUST MATCH vlhe/VERSION - check-all fails if not
+VERSION="1.2.0"   # MUST MATCH vlhe/VERSION - check-all fails if not
 
 # ------------------------------------------------------------------
 # Redrawing in place, the way UQM's build.sh does
@@ -158,6 +158,72 @@ esac
 # Also off when stdout is not a terminal, so a captured run reads as
 # plain text rather than as a screenful of escapes.
 [ -t 1 ] || USE_CLEAR=""
+
+# THE ALTERNATE SCREEN - 2026-10-16 (design/54 L08). The menus draw on
+# the terminal's second screen where it has one, as less and vi do, so
+# quitting puts back what was there. STILL NO tput (see "NO tput"
+# above - it was one cause of the first TUI's ~2000 processes, design/57):
+# the codes are written here, chosen by TERM and COLORTERM, and printed
+# with echo -n, a builtin in both shells - so this starts NO process.
+# TESTED on Corel 1.2 and Red Hat 6 (design/54 L08):
+#   xterm, nxterm, Konsole (KDE 1.1), kvt   - xterm's ?1048/?1047 (all
+#       set TERM=xterm; Corel's and Red Hat's xterm entries give these)
+#   rxvt 2.6, GNOME Terminal 1.0.4, Eterm 0.8.7 - only the OLDER ?47
+#       form: they set TERM=xterm and ignore ?1047/?1048, so they are
+#       told apart by COLORTERM (rxvt*, gnome-terminal, Eterm*); the
+#       codes are xterm-r6's, the same in both systems' terminfo.
+#       Eterm from its source (case 47 only), not yet run
+#   TERM xterm-color, xterm-r6, nxterm, rxvt*, kterm - ?47, as their
+#       own terminfo entries say on Corel 1.2
+#   the text console (2.2 has no second screen), and anything else -
+#       nothing is sent, and the screen is cleared as before
+# Support cannot be detected from terminfo - rxvt and GNOME Terminal
+# list smcup and ignored xterm's - so the codes are chosen, not probed.
+# Ended BEFORE the closing messages, which land on the restored screen,
+# and by the signal trap and at any other exit. bash 1.14.7 (Red Hat 6)
+# and 2.01.1: no [[ ]], no printf builtin (the ESC above is the one
+# printf, already run).
+ALT_ON=""
+ALT_ENTER=""
+ALT_LEAVE=""
+
+alt_screen_start() {
+    [ -n "$USE_CLEAR" ] || return 0
+    _alt=""
+    case "${COLORTERM:-}" in
+        rxvt* | gnome-terminal* | Eterm* ) _alt=old ;;
+    esac
+    if [ -z "$_alt" ]; then
+        case "$TERM" in
+            xterm-color | xterm-r6 | nxterm* | rxvt* | kterm* ) _alt=old ;;
+            xterm-r5 )                                          ;;
+            xterm* )                                            _alt=new ;;
+        esac
+    fi
+    case "$_alt" in
+        new )
+            ALT_ENTER="${ESC}[?1048h${ESC}[?1047h"
+            ALT_LEAVE="${ESC}[?1047l${ESC}[?1048l"
+            ;;
+        old )
+            ALT_ENTER="${ESC}7${ESC}[?47h"
+            ALT_LEAVE="${ESC}[2J${ESC}[?47l${ESC}8"
+            ;;
+        * )
+            return 0
+            ;;
+    esac
+    echo -n "$ALT_ENTER"
+    ALT_ON=1
+    return 0
+}
+
+alt_screen_end() {
+    [ -n "$ALT_ON" ] || return 0
+    ALT_ON=""
+    echo -n "$ALT_LEAVE"
+    return 0
+}
 
 # ------------------------------------------------------------------
 # Where things go
@@ -552,7 +618,11 @@ load_defaults() {
 # this only has to read what we write. `Key = value' with optional
 # spaces, `[Section]' headers, `;' comments.
 load_existing() {
-    [ -f "$CONF" ] || return 0
+    # FROM LOAD_FROM WHEN SET - a non-root user's draft starts from the
+    # machine's file, and Load settings from a file reads any file - and
+    # from the file being written otherwise (2026-10-09).
+    _lfrom="${LOAD_FROM:-$CONF}"
+    [ -f "$_lfrom" ] || return 0
 
     # ONE awk FOR THE WHOLE FILE - 2026-10-05. This was a shell loop
     # over every config line that walked the whole settings table per
@@ -596,7 +666,7 @@ load_existing() {
 "
     done
 
-    _pairs=`{ echo "$_tab"; echo "@@vlhe-table-end@@"; cat "$CONF"; } | awk '
+    _pairs=`{ echo "$_tab"; echo "@@vlhe-table-end@@"; cat "$_lfrom"; } | awk '
         phase == 0 {
             if ($0 == "@@vlhe-table-end@@") { phase = 1; next }
             if (split($0, f, "|") < 3) next
@@ -768,7 +838,12 @@ show_menu() {
     eval _mhelp="\$STR_MENU_${_m}_HELP"
     [ -n "$_mhelp" ] && echo "$_mhelp"
     echo ""
-    echo "  Writing: $CONF"
+    if [ -n "$DRAFT" ]; then
+        echo "  Writing your draft: $CONF"
+        echo "  (not root - root loads it into $SYSCONF)"
+    else
+        echo "  Writing: $CONF"
+    fi
     echo ""
 
     _n=0
@@ -794,6 +869,14 @@ show_menu() {
                 padv "$_title" 46
                 echo "  $_num. $PADDED ..."
                 ;;
+            !* )
+                # AN ACTION ROW: its title and `...' - it opens a
+                # screen, like a submenu, rather than showing a value.
+                _act="${_e#!}"
+                eval _title="\$STR_$_act"
+                padv "$_title" 46
+                echo "  $_num. $PADDED ..."
+                ;;
             * )
                 eval _type="\$TYPE_$_e"
                 eval _prompt="\$STR_$_e"
@@ -803,6 +886,16 @@ show_menu() {
                 ;;
         esac
     done
+
+    # A NOTE FROM THE LAST ACTION, ONCE - an action that has an outcome
+    # to say (Measure this machine, Load settings from a file) leaves it
+    # here instead of pausing for Enter, so every row returns straight
+    # to the menu (design/36 row 191, 2026-10-09).
+    if [ -n "$MENU_NOTE" ]; then
+        echo ""
+        echo "  $MENU_NOTE"
+        MENU_NOTE=""
+    fi
 
     echo ""
     echo "Enter a number to change a setting,"
@@ -822,6 +915,7 @@ show_menu() {
 # reference checked before the first screen - a wrong key or a
 # missing menu is a message with the line number, not a blank row.
 MENUS=""
+MENU_NOTE=""    # an action's outcome, shown once by show_menu()
 
 load_menu() {
     _lineno=0
@@ -869,6 +963,23 @@ load_menu() {
                     esac
                     eval "MENUITEMS_$_w2=\"\$MENUITEMS_$_w2 @$_w3\""
                     eval "MENUREF_$_w3=$_lineno"
+                elif [ "$_w4" = "action" ]; then
+                    # AN ACTION ROW: not a setting, something the engine
+                    # DOES when picked (2026-10-08, for MeasureMachine -
+                    # design/54 G25). Known by name here, !NAME in the
+                    # menu; its title is STR_NAME like a setting's.
+                    case "$_w3" in
+                        MeasureMachine | LoadFile ) ;;
+                        * )
+                            echo "setup: $MENUFILE:$_lineno: '$_w3' is not an action this setup knows" >&2
+                            _bad=1; continue ;;
+                    esac
+                    eval _name="\$STR_$_w3"
+                    if [ -z "$_name" ]; then
+                        echo "setup: $MENUFILE:$_lineno: no STR_$_w3 in $STRINGS" >&2
+                        _bad=1; continue
+                    fi
+                    eval "MENUITEMS_$_w2=\"\$MENUITEMS_$_w2 !$_w3\""
                 else
                     lineof "$_w3" _sl
                     if [ -z "$_sl" ]; then
@@ -1882,6 +1993,385 @@ edit_setting() {
 }
 
 # ------------------------------------------------------------------
+# Actions - rows that do something rather than hold a value
+# ------------------------------------------------------------------
+
+# MEASURE THIS MACHINE - design/54 G25. Runs `vlhe measure -m' with
+# the General MIDI font set in this session and offers to put the
+# recommendation into Rate, Voices, Reverb and Chorus. The rule is
+# vlhe_measure.h's; this only shows the runs as they go and asks.
+#
+# THE RESULT LINE CROSSES A PIPE. `cmd | while read' runs the loop in
+# a subshell on this bash, so a variable set there is gone after it;
+# the subshell writes the `recommend' line to a file beside the
+# config instead - ours, made fresh, removed after. The progress lines
+# are shown as they arrive; the whole thing can be a minute or two on
+# a Pentium, which is why they are shown at all.
+measure_machine() {
+    echo "$USE_CLEAR"
+    echo "  -= Measure this machine =-"
+    show_help MeasureMachine
+    echo ""
+    # THE vlhe BESIDE THIS SCRIPT, installed or portable - 2026-10-16.
+    # An installed copy called the bare name, so a user who started
+    # /usr/sbin/setup-vlhe without /usr/sbin on the PATH (the usual
+    # case for an ordinary user) got no answer, and the error saying
+    # why was thrown away. The bare name is the last resort only.
+    if [ -x "$HERE/vlhe" ]; then _vl="$HERE/vlhe"; else _vl=vlhe; fi
+    echo "  128, 64, 32 and 16 voices are held for two seconds each on VLHE's"
+    echo "  own benchmark font and the synth is timed - nothing is played,"
+    echo "  seconds on most machines. From that the rate, voices and"
+    echo "  effects this machine keeps up with are worked out."
+    echo ""
+    # ONE PROMPT - design/36 row 191, the user on the Red Hat guest
+    # 2026-10-09. This asked "confirm on the test piece? y/N" and then
+    # "ENTER to start, or b to go back", so declining the piece took
+    # one Enter and starting another; and with no font set only the
+    # second appeared. Now one line: ENTER measures, c measures and
+    # then checks the answer on the piece (offered only when there is
+    # a General MIDI font to check it with), b goes back.
+    getv DefaultFont0 _mf
+    _canc=""
+    if [ -n "$_mf" ] && [ -r "$_mf" ]; then _canc=1; fi
+    if [ -n "$_canc" ]; then
+        echo "  ENTER to measure, c to measure and then check the answer"
+        echo "  on a 23-second test piece with"
+        echo "  $_mf"
+        echo "  (a minute or more on a slow machine), or b to go back: "
+    else
+        echo "  ENTER to measure, or b to go back: "
+    fi
+    read -r _go
+    _confirm=""
+    case "$_go" in
+        b | B ) return 0 ;;
+        c | C ) [ -n "$_canc" ] && _confirm="-c" ;;
+    esac
+    echo ""
+    if ! type "$_vl" >/dev/null 2>&1; then
+        echo "  Could not run vlhe measure: no vlhe program was found beside"
+        echo "  this one or on the PATH. Is VLHE installed? It looked in:"
+        echo "    $HERE"
+        return 1
+    fi
+
+    # NO TEMPORARY FILE - design/36 row 191, 2026-10-09. The answer
+    # was kept in "$CONF.measure.$$", beside the config, because the
+    # loop reading the measurement runs in a pipeline; an ordinary
+    # user cannot create a file in /etc, so the measurement ran and
+    # the answer was lost ("Permission denied", "No recommendation").
+    # Now the loop runs inside $( ): its progress goes to the terminal
+    # on stderr, and only the `recommend' line comes out on stdout.
+    # IN A FUNCTION, NOT WRITTEN INSIDE THE $( ) - 2026-10-09. Stock
+    # bash 2.01.1 finds the end of $( ) by counting parentheses, so the
+    # case patterns' unpaired `)' closed it early and the whole script
+    # failed to parse ("syntax error near unexpected token `;'") on
+    # every stock machine. check-all now parses this file with that bash.
+    # ITS stderr IS NOT DISCARDED - 2026-10-16. `vlhe measure -m' reports
+    # its own failures on stdout ("error ..."), shown below; anything on
+    # stderr is a failure from outside it - the program missing, a crash
+    # - and `2>/dev/null' hid exactly that, leaving "see above" with
+    # nothing above (the user, running setup-vlhe on the workstation).
+    _measure_read() {
+    if [ -n "$_confirm" ]; then
+        "$_vl" measure -m -c -f "$_mf"
+    else
+        "$_vl" measure -m
+    fi | while read -r _k _kr; do
+        case "$_k" in
+            run )
+                # run N rate=R voices=V fx=on|off bench=0|1
+                _rn=""; _rr=""; _rv=""; _rf=""; _rb=1
+                for _kv in $_kr; do
+                    case "$_kv" in
+                        rate=* ) _rr="${_kv#rate=}" ;;
+                        voices=* ) _rv="${_kv#voices=}" ;;
+                        fx=* ) _rf="${_kv#fx=}" ;;
+                        bench=* ) _rb="${_kv#bench=}" ;;
+                        * ) _rn="$_kv" ;;
+                    esac
+                done
+                if [ "$_rb" = 1 ]; then
+                    echo "  run $_rn: $_rv voices held, effects $_rf ..." >&2
+                else
+                    echo "  run $_rn: the test piece at $_rr Hz, $_rv voices, effects $_rf ..." >&2
+                fi
+                ;;
+            done )
+                # done N fits=F p99=P worst=W meanus=M
+                _dm=""; _df=""
+                for _kv in $_kr; do
+                    case "$_kv" in
+                        meanus=* ) _dm="${_kv#meanus=}" ;;
+                        fits=* ) _df="${_kv#fits=}" ;;
+                    esac
+                done
+                if [ "$_rb" = 1 ]; then
+                    echo "    $_dm us per block" >&2
+                elif [ "$_df" = 1 ]; then
+                    echo "    keeps up" >&2
+                else
+                    echo "    falls behind" >&2
+                fi
+                ;;
+            recommend ) echo "$_kr" ;;
+            error ) echo "  could not measure: $_kr" >&2 ;;
+        esac
+    done
+    }
+    _rest=$(_measure_read)
+    if [ -z "$_rest" ]; then
+        echo ""
+        echo "  No recommendation - the measurement did not finish (any"
+        echo "  reason is above)."
+        return 1
+    fi
+    _rr=""; _rv=""; _rrev=""; _rcho=""; _rfit=""; _rc=""
+    for _kv in $_rest; do
+        case "$_kv" in
+            rate=* ) _rr="${_kv#rate=}" ;;
+            voices=* ) _rv="${_kv#voices=}" ;;
+            reverb=* ) _rrev="${_kv#reverb=}" ;;
+            chorus=* ) _rcho="${_kv#chorus=}" ;;
+            fits=* ) _rfit="${_kv#fits=}" ;;
+            confirm=* ) _rc="${_kv#confirm=}" ;;
+        esac
+    done
+
+    # WHAT IT MEANS, NOT WHAT IT COST - design/36 row 191, the user:
+    # "'The synth here costs 393.3 us per voice per block plus 1489 us
+    # with the effects on' - that means nothing to a user." The run
+    # lines above keep their figures; the answer is said in notes,
+    # rate and effects. The cost figures stay in `vlhe measure -m'.
+    case "$_rr" in
+        44100 ) _rq="CD quality" ;;
+        22050 ) _rq="half of CD quality" ;;
+        * ) _rq="" ;;
+    esac
+    if [ "$_rrev" = 1 ] || [ "$_rcho" = 1 ]; then _rfxw="with reverb and chorus"; else _rfxw="without reverb and chorus"; fi
+    echo ""
+    if [ "$_rfit" = 1 ]; then
+        echo "  This machine can play up to $_rv notes at once at $_rr Hz"
+        echo "  ${_rq:+($_rq) }$_rfxw."
+    else
+        echo "  This machine cannot keep up with MIDI even at the lightest"
+        echo "  settings - $_rv notes at $_rr Hz $_rfxw - so expect notes"
+        echo "  to drop in busy music. Those are still the best it can do."
+    fi
+    case "$_rc" in
+        1 ) echo "  Checked on the test piece: it keeps up." ;;
+        2 ) echo "  On the test piece it fell behind, so this is one step lower." ;;
+        -1 ) echo "  (Not checked on the test piece: no General MIDI font is set.)" ;;
+    esac
+    echo ""
+    echo "  Use these settings? (y/N): "
+    read -r _yes
+
+    # BACK TO THE MENU AT ONCE, the outcome shown there - design/36
+    # row 191, the user: "the extra prompt no other menu has". This
+    # printed "Set - s saves them." or "Unchanged." and paused for
+    # Enter so the redraw would not wipe it; MENU_NOTE carries it onto
+    # the redrawn menu instead, the way every other row returns.
+    _rsum="$_rr Hz, $_rv voices, reverb and chorus $( [ "$_rrev" = 1 ] && echo on || echo off )"
+    case "$_yes" in
+        y | Y )
+            setval Rate "$_rr"
+            setval Voices "$_rv"
+            setval Reverb "$_rrev"
+            setval Chorus "$_rcho"
+            MENU_NOTE="Measured: $_rsum - set; s saves them."
+            ;;
+        * ) MENU_NOTE="Measured: $_rsum - unchanged." ;;
+    esac
+    return 0
+}
+
+# LOAD SETTINGS FROM A FILE - design/51's File > Load Configuration, for
+# setup-vlhe (2026-10-09): root brings in an ordinary user's draft, or
+# anyone a file of machine settings. Root NAMES the file - nothing here
+# looks through users' folders. It loads into this session only; s
+# writes it, so it can be looked over first. Only the settings this
+# program knows are read, by the same reader as the file at start.
+load_file() {
+    echo "$USE_CLEAR"
+    echo "  -= Load settings from a file =-"
+    show_help LoadFile
+    echo ""
+    echo "  An ordinary user's draft is ~NAME/.vlhe/vlhe-draft.conf."
+    echo ""
+    echo "  File to load (ENTER to go back): "
+    read -r _lf
+    [ -n "$_lf" ] || return 0
+    case "$_lf" in
+        "~/"* ) _lf="$HOME/${_lf#\~/}" ;;
+        "~"* )
+            # ~NAME/...: the named user's home, from /etc/passwd
+            _lu="${_lf#\~}"; _lu="${_lu%%/*}"; _lr="${_lf#\~$_lu}"
+            _lh=`awk -F: -v u="$_lu" '$1 == u { print $6; exit }' /etc/passwd`
+            [ -n "$_lh" ] && _lf="$_lh$_lr"
+            ;;
+    esac
+    if [ -d "$_lf" ]; then
+        echo "  $_lf is a folder - nothing loaded."
+        return 1
+    fi
+    if [ ! -r "$_lf" ]; then
+        echo "  Cannot read $_lf - nothing loaded."
+        return 1
+    fi
+
+    # WHAT IT WOULD CHANGE, BEFORE IT IS TAKEN - the GUI's Load
+    # Configuration review, here (the user, 2026-10-17: "it should show
+    # the changes like the gui it may need multiple pages"). Every
+    # setting's value and its menu text are kept, the file is read over
+    # them, and each that differs becomes a line `Label  old -> new'
+    # under the title of the menu it is in, in menu order. Accepted, the
+    # file's values stay; cancelled, or nothing differs, the kept ones
+    # go back. All in shell builtins - no process per setting.
+    for LINE in $SETTINGS_LINES; do
+        _key="${LINE%%|*}"
+        eval "LOLD_$_key=\"\$VAL_$_key\""
+        eval _type="\$TYPE_$_key"
+        show_value "$_key" "$_type"
+        eval "LOLDSV_$_key=\"\$_sv\""
+    done
+    _lraw="$VAL_RAW_Gain"
+    _lgff="$VAL_GainFromFile"
+
+    LOAD_FROM="$_lf"
+    load_existing
+    LOAD_FROM=""
+
+    # THE LINES, numbered LREV_1..LREV_$_ln: a menu title when the
+    # group changes, then its settings; LREVG_<n> is the title a line
+    # belongs to, for a page that starts mid-group. _lc counts settings.
+    _ln=0
+    _lc=0
+    for _lm in $MENUS; do
+        _lhead=""
+        eval _entries="\$MENUITEMS_$_lm"
+        for _e in $_entries; do
+            case "$_e" in @* | !* ) continue ;; esac
+            eval _new="\$VAL_$_e"
+            eval _old="\$LOLD_$_e"
+            [ "$_new" = "$_old" ] && continue
+            if [ -z "$_lhead" ]; then
+                eval _lhead="\$STR_MENU_$_lm"
+                if [ "$_ln" -gt 0 ]; then
+                    _ln=$(( $_ln + 1 )); eval "LREV_$_ln=''"
+                    eval "LREVG_$_ln=''"
+                fi
+                _ln=$(( $_ln + 1 )); eval "LREV_$_ln=\"  \$_lhead\""
+                eval "LREVG_$_ln=''"
+            fi
+            eval _type="\$TYPE_$_e"
+            show_value "$_e" "$_type"
+            eval _osv="\$LOLDSV_$_e"
+            eval _prompt="\$STR_$_e"
+            padv "$_prompt" 38
+            _ln=$(( $_ln + 1 ))
+            eval "LREV_$_ln=\"      \$PADDED  \$_osv  ->  \$_sv\""
+            eval "LREVG_$_ln=\"\$_lhead\""
+            _lc=$(( $_lc + 1 ))
+        done
+    done
+
+    if [ "$_lc" -eq 0 ]; then
+        load_file_restore
+        MENU_NOTE="Nothing in $_lf would change these settings - nothing loaded."
+        return 0
+    fi
+
+    # PAGES OF 14 LINES - 24 rows less the heading and the prompt. ENTER
+    # turns the page and, on the last, cancels: taking a file is never
+    # what ENTER does by itself.
+    _lpages=$(( ($_ln + 13) / 14 ))
+    _lpage=1
+    while :; do
+        echo "$USE_CLEAR"
+        echo "  -= Load settings from a file =-"
+        echo "  $_lf"
+        echo ""
+        if [ "$_lpages" -gt 1 ]; then
+            echo "  These settings would change ($_lc) - page $_lpage of $_lpages:"
+        else
+            echo "  These settings would change ($_lc):"
+        fi
+        echo ""
+        _li=$(( ($_lpage - 1) * 14 + 1 ))
+        _lend=$(( $_lpage * 14 ))
+        [ "$_lend" -le "$_ln" ] || _lend=$_ln
+        # A PAGE STARTING MID-GROUP SAYS WHOSE SETTINGS THEY ARE; one
+        # starting on the blank line between groups skips it.
+        eval _lg="\$LREVG_$_li"
+        eval _lt="\$LREV_$_li"
+        if [ -n "$_lg" ]; then
+            echo "  $_lg (continued)"
+        elif [ -z "$_lt" ]; then
+            _li=$(( $_li + 1 ))
+        fi
+        while [ "$_li" -le "$_lend" ]; do
+            eval "echo \"\$LREV_$_li\""
+            _li=$(( $_li + 1 ))
+        done
+        echo ""
+        if [ "$_lpage" -lt "$_lpages" ]; then
+            [ "$_lpage" -gt 1 ] && echo "  p  previous page"
+            echo "  ENTER  next page"
+            echo "  y  use these (nothing is written until s)"
+            echo "  n  cancel - nothing loaded"
+        else
+            [ "$_lpage" -gt 1 ] && echo "  p  previous page"
+            echo "  y  use these (nothing is written until s)"
+            echo "  n or ENTER  cancel - nothing loaded"
+        fi
+        echo ""
+        echo -n "  Choice: "
+        read -r _lans || _lans=n
+        case "$_lans" in
+            y | Y )
+                MENU_NOTE="Loaded $_lc change(s) from $_lf - not written yet; s writes $CONF."
+                return 0
+                ;;
+            p | P )
+                [ "$_lpage" -gt 1 ] && _lpage=$(( $_lpage - 1 ))
+                ;;
+            "" )
+                if [ "$_lpage" -lt "$_lpages" ]; then
+                    _lpage=$(( $_lpage + 1 ))
+                else
+                    break
+                fi
+                ;;
+            n | N ) break ;;
+            * ) ;;
+        esac
+    done
+    load_file_restore
+    MENU_NOTE="Nothing was loaded from $_lf."
+    return 0
+}
+
+# PUT BACK WHAT load_file() KEPT - every setting, and Gain's file value.
+load_file_restore() {
+    for LINE in $SETTINGS_LINES; do
+        _key="${LINE%%|*}"
+        eval "VAL_$_key=\"\$LOLD_$_key\""
+    done
+    VAL_RAW_Gain="$_lraw"
+    VAL_GainFromFile="$_lgff"
+    return 0
+}
+
+run_action() {
+    case "$1" in
+        MeasureMachine ) measure_machine ;;
+        LoadFile ) load_file ;;
+        * ) echo "setup: unknown action $1" >&2; return 1 ;;
+    esac
+}
+
+# ------------------------------------------------------------------
 # Writing
 # ------------------------------------------------------------------
 
@@ -1896,6 +2386,15 @@ edit_setting() {
 # has no way to call it, and `sync' would flush the whole system. The
 # window is smaller than the one the rename closes.
 write_config() {
+    # A DRAFT'S FOLDER may not exist yet (a user who never ran the
+    # control centre has no ~/.vlhe); the control centre makes it too.
+    if [ -n "$DRAFT" ]; then
+        _dd=`dirname "$CONF"`
+        [ -d "$_dd" ] || mkdir -p "$_dd" || {
+            echo "setup: cannot make $_dd for your draft" >&2
+            return 1
+        }
+    fi
     _tmp="$CONF.tmp"
     _old="$CONF.old"
 
@@ -2177,6 +2676,10 @@ usage() {
     echo ""
     echo "Writes a VLHE configuration file. It does NOT load modules"
     echo "or start daemons - that is 'vlhe apply'."
+    echo ""
+    echo "Run by anyone but root (and with no -f), it saves a draft -"
+    echo "~/.vlhe/vlhe-draft.conf - which root brings in with Load"
+    echo "settings from a file."
 }
 
 while [ $# -gt 0 ]; do
@@ -2184,6 +2687,7 @@ while [ $# -gt 0 ]; do
         -f ) shift
              [ $# -gt 0 ] || { usage >&2; exit 2; }
              CONF="$1"
+             CONF_EXPLICIT=1
              # NOT THE SEED - design/57 finding 5: -f changed CONF only,
              # so a trial run as root recorded the installation defaults
              # from the trial's values, once and for good.
@@ -2195,6 +2699,30 @@ while [ $# -gt 0 ]; do
     shift
 done
 
+# A NON-ROOT USER SAVES A DRAFT - design/51, which the control centre
+# has done since 2026-10-01; setup-vlhe follows it 2026-10-09 (the
+# user: "should the setup-vlhe save a draft as a non root user" - yes).
+# Run by anyone but root, with no -f and no VLHE_CONF, it writes the
+# SAME file the control centre does - ~/.vlhe/vlhe-draft.conf, or
+# vlhe-draft.conf in a portable folder - starting from that draft if
+# there is one, else from /etc/vlhe.conf. Root brings it in with Load
+# settings from a file. It used to let a user through every menu and
+# then refuse the save ("are you root?"), losing the work.
+DRAFT=""
+if [ -z "$CONF_EXPLICIT" ] && [ -z "$VLHE_CONF" ] && [ "`id -u`" != 0 ]; then
+    if [ -f "$HERE/PORTABLE" ]; then
+        DRAFT="$HERE/vlhe-draft.conf"
+    elif [ -n "$HOME" ]; then
+        DRAFT="$HOME/.vlhe/vlhe-draft.conf"
+    fi
+    if [ -n "$DRAFT" ]; then
+        if [ -f "$DRAFT" ]; then LOAD_FROM="$DRAFT"; else LOAD_FROM="$CONF"; fi
+        SYSCONF="$CONF"
+        CONF="$DRAFT"
+        SEED_SKIP=1
+    fi
+fi
+
 # A DIRECTORY IS REFUSED (design/57 12): the temporary file was moved
 # INSIDE it and "Wrote .../adir" printed.
 if [ -d "$CONF" ]; then
@@ -2204,7 +2732,10 @@ fi
 
 # A SIGNAL DURING A SAVE takes the temporaries with it (design/57 12);
 # the error paths already do.
-trap 'rm -f "$CONF.tmp" "$CONF.tmp.pairs" "$SEED.tmp"; exit 1' 1 2 15
+trap 'rm -f "$CONF.tmp" "$CONF.tmp.pairs" "$SEED.tmp"; alt_screen_end; exit 1' 1 2 15
+# AND ANY OTHER EXIT puts the terminal's first screen back (a no-op once
+# alt_screen_end has run, and before alt_screen_start has).
+trap 'alt_screen_end' 0
 
 # The settings table, newline-separated, with blanks dropped. Held in
 # a variable rather than re-parsed each time it is walked.
@@ -2275,11 +2806,15 @@ eval "$SETTINGS_INDEX"
 
 load_defaults
 load_existing
+LOAD_FROM=""
 load_menu
 
 # THE MENU STACK - which menu is showing, and the way back. `main'
 # at the bottom, a submenu's name pushed when it opens, popped on b.
 MENU_STACK="main"
+
+# The menus from here on draw on the second screen, if there is one.
+alt_screen_start
 
 while :; do
     _menu="${MENU_STACK##* }"
@@ -2291,6 +2826,7 @@ while :; do
         '' ) continue ;;
 
         q | Q )
+            alt_screen_end
             echo "Nothing written."
             exit 0
             ;;
@@ -2306,7 +2842,19 @@ while :; do
             ;;
 
         s | S )
-            if write_config; then
+            if [ -n "$DRAFT" ] && write_config; then
+                alt_screen_end
+                echo ""
+                echo "Saved your draft: $CONF"
+                if [ -f "$CONF.old" ]; then
+                    echo "Previous draft kept as $CONF.old"
+                fi
+                echo ""
+                echo "These are not the machine's settings until root loads"
+                echo "them: setup-vlhe as root, Load settings from a file."
+                exit 0
+            elif [ -z "$DRAFT" ] && write_config; then
+                alt_screen_end
                 echo ""
                 echo "Wrote $CONF"
                 if [ -f "$CONF.old" ]; then
@@ -2384,6 +2932,9 @@ while :; do
                         # A SUBMENU OPENS - pushed, and the loop
                         # redraws it. No pause: nothing was printed.
                         MENU_STACK="$MENU_STACK ${_entry#@}"
+                        ;;
+                    !* )
+                        run_action "${_entry#!}" || pause_if_clearing
                         ;;
                     * )
                         # BACK TO THE MENU AT ONCE - UQM's build.sh, the

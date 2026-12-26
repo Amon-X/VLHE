@@ -164,19 +164,26 @@ vmidid_ctl_repfifo(void)
 /* ------------------------------------------------------------------ */
 
 /*
- * MAKE A FIFO IF IT IS NOT THERE. An existing one is fine and is the
- * common case: /var/run is cleared at boot, but a daemon restarted
- * within one boot finds its own.
+ * MAKE A FIFO IF IT IS NOT THERE, AND MAKE IT 0660. An existing one
+ * is fine and is the common case: /var/run is cleared at boot, but a
+ * daemon restarted within one boot finds its own.
  *
- * MODE 0660 IS A REQUEST, NOT A GUARANTEE - mkfifo is masked by
- * umask, exactly as vdiscd_ctl.c notes. A caller that needs the
- * mode must chmod it.
+ * mkfifo's 0660 is masked by umask, exactly as vdiscd_ctl.c notes, so
+ * the mode is set again explicitly below.
  */
 static int
 make_fifo(const char *path)
 {
     if (mkfifo(path, 0660) < 0 && errno != EEXIST)
         return -1;
+    /* SAID AGAIN, AS vdiscd_ctl.c DOES - design/36 row 196, 2026-10-09.
+     * This function used to stop above, with the comment over it saying
+     * a caller must chmod and no caller doing so. On the Red Hat guest
+     * the boot's umask 022 made both FIFOs prw-r-----: the group could
+     * read the synth's channel and not write it, so `vlhe login' as a
+     * user reached nothing. An existing FIFO is put right too - a
+     * daemon restarted within one boot finds the one it made. */
+    (void) chmod(path, 0660);
     return 0;
 }
 

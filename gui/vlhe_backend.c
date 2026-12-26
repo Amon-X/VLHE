@@ -148,6 +148,12 @@ vdisc_node_open(const char *node)
 
 static struct vlhe_conf cfg_sys;
 static struct vlhe_conf cfg_usr;
+static int real_user_is_root(void);     /* defined with the font code */
+/* ROOT'S FILE STILL CARRIES A STALE Font* - set by the strip in
+ * load_config(), so the next save rewrites the half and the key leaves
+ * the file; NOT `dirty', which would make the window ask about changes
+ * nobody made. */
+static int g_usr_stale_fonts;
 static int cfg_loaded;
 /* WHY THE SYSTEM FILE MUST NOT BE ACTED ON, or empty if it may -
  * design/49 T0. Set whenever it is read; see vlhe_conf_system_trusted(). */
@@ -457,6 +463,34 @@ load_config(void)
     if (cfg_usr_path[0] == '\0'
         || vlhe_conf_read(&cfg_usr, cfg_usr_path) < 0)
         cfg_usr.n = 0;
+
+    /*
+     * ROOT HAS NO FONTS OF ITS OWN - 2026-10-08, the second root-font
+     * bug. Root owns the system config, so root's fonts ARE the
+     * machine's, DefaultFont0/1 there (design/54 D15); a Font0/Font1 in
+     * root's own file is a leftover and means nothing. The first fix
+     * (b54bf1b7) taught the Sound Fonts page and the setter that rule
+     * and left vlhe_fonts_effective() - what `vlhe apply', reload and
+     * `vlhe measure' start the synth from - reading root's file first,
+     * so a stale Font0 = SC-55 there beat the DefaultFont0 = SC-88
+     * setup-vlhe had just written (the Red Hat 6 guest, the user:
+     * "root font bug still present").
+     *
+     * SO THE RULE LIVES HERE, IN THE DATA, NOT IN THE READERS: this is
+     * the one place the user half enters memory, and after it root's
+     * half simply carries no font - every reader, present or future,
+     * sees DefaultFont* for root without having an opinion. Root's
+     * next save writes the half as held, so the stale key leaves the
+     * file by itself. vlhe.conf(5) says the same under Font0.
+     */
+    if (real_user_is_root()) {
+        if (vlhe_conf_get(&cfg_usr, "Midi Settings", "Font0", "")[0] != '\0'
+            || vlhe_conf_get(&cfg_usr, "Midi Settings", "Font1", "")[0] != '\0')
+            g_usr_stale_fonts = 1;
+        vlhe_conf_unset(&cfg_usr, "Midi Settings", "Font0");
+        vlhe_conf_unset(&cfg_usr, "Midi Settings", "Font1");
+        cfg_usr.dirty = 0;      /* nothing the user chose */
+    }
 
     /*
      * STRAY [Interface] KEYS UNDER [CDG Viewer] - 2026-10-01. Until
@@ -834,7 +868,7 @@ vlhe_commit(struct vlhe_commit_err *err, int create)
     }
 
 user_file:
-    if (cfg_usr.dirty) {
+    if (cfg_usr.dirty || g_usr_stale_fonts) {   /* stale: see load_config() */
         int rc, saved_errno;
 
         /*
@@ -1004,6 +1038,7 @@ user_file:
             return -1;
         }
         cfg_usr.dirty = 0;
+        g_usr_stale_fonts = 0;
     }
 
     return 0;
@@ -1443,6 +1478,28 @@ dsp_node_ok(const char *v)
  */
 static const char *const av_keys[VLHE_AUTOVOICE_N];   /* defined below */
 
+/*
+ * [Sound Settings] MixRate FROM A DRAFT - 2026-12-25. No control
+ * centre page sets it (setup-vlhe's Sound page does: ask the card,
+ * 22050, 44100, 48000), so there was no setter and a draft carrying it
+ * was "skipped" (86Box test 7f). The setter takes the getter's own
+ * bounds, as vlhe_set_midi_release_ms() does: 0, or 8000..48000 -
+ * vlhe_mix_rate() reads anything else as 0, so it is refused here
+ * rather than taken and then ignored. MEMORY ONLY, like the rest.
+ */
+static void sys_set_int(const char *section, const char *key, int v,
+                        int cur);       /* defined below */
+
+static int
+set_mix_rate(int r)
+{
+    if (r != 0 && (r < 8000 || r > 48000))
+        return -1;
+    load_config();
+    sys_set_int("Sound Settings", "MixRate", r, vlhe_mix_rate());
+    return 0;
+}
+
 static int
 draft_key(const char *sec, const char *key, const char *val)
 {
@@ -1498,7 +1555,12 @@ draft_key(const char *sec, const char *key, const char *val)
     if (strcmp(sec, "Midi Settings") == 0) {
         if (strcmp(key, "ChannelRelease") == 0)
             return num && vlhe_set_midi_release_ms(v) == 0;
-        if (strncmp(key, "AutoVoice", 9) == 0) {
+        /* NOT "AutoVoices" - the on/off switch shares the prefix and
+         * is the synth's, below. Until 2026-12-25 this branch caught
+         * it first and, not being one of the six levels, skipped it,
+         * so `sy.auto_voices = v' never ran (86Box test 7f). */
+        if (strncmp(key, "AutoVoice", 9) == 0
+            && strcmp(key, "AutoVoices") != 0) {
             int av[VLHE_AUTOVOICE_N], i;
 
             /* THE WHOLE SET, ONE KEY MOVED, through the daemon's own
@@ -1534,6 +1596,13 @@ draft_key(const char *sec, const char *key, const char *val)
         else if (strcmp(key, "Drives") == 0)    m.ndevs = v;
         else if (strcmp(key, "Packet") == 0)    m.packet = v;
         else if (strcmp(key, "LinkCdrom") == 0) m.link_cdrom = v;
+        else if (strcmp(key, "DrivesAutoLoad") == 0) {
+            /* A CHECKBOX on the CD page's Options tab: 0 or 1, where
+             * the setter would read any number as on. */
+            if (v != 0 && v != 1)
+                return 0;
+            m.drives_autoload = v;
+        }
         else return -1;
         return num && vlhe_set_modopts(&m) == 0;
     }
@@ -1545,6 +1614,8 @@ draft_key(const char *sec, const char *key, const char *val)
             return num && vlhe_mixer_set_restore(v) == 0;
         if (strcmp(key, "SaveProgramLevels") == 0)
             return num && vlhe_progvol_set_enabled(v) == 0;
+        if (strcmp(key, "MixRate") == 0)
+            return num && set_mix_rate(v) == 0;
         memset(&snd, 0, sizeof snd);
         (void) vlhe_sound(&snd);
         if (vlhe_set_sound(&snd) != 0)
@@ -1587,7 +1658,12 @@ draft_key(const char *sec, const char *key, const char *val)
         else if (strcmp(key, "Law") == 0)      sy.law = v;
         else if (strcmp(key, "Filter") == 0)   sy.filter = v;
         else if (strcmp(key, "Rate") == 0)     sy.rate = v;
-        else if (strcmp(key, "AutoVoices") == 0) sy.auto_voices = v;
+        else if (strcmp(key, "AutoVoices") == 0) {
+            if (v != 0 && v != 1)       /* a checkbox, as below */
+                return 0;
+            sy.auto_voices = v;
+        }
+        else if (strcmp(key, "ModEnv") == 0)  sy.modenv = v;
         else return -1;
         return num && vlhe_set_synth(&sy) == 0;
     }
@@ -4344,7 +4420,11 @@ vlhe_fonts_effective(struct vlhe_font *out, int max, int *from_machine)
     if (n > 0)
         return n;
     n = fonts_from(&cfg_sys, "DefaultFont", out, max);
-    if (n > 0 && from_machine != NULL)
+    /* ROOT'S OWN SLOTS, not "the machine's" to root - load_config()
+     * has emptied root's user half of fonts, so this branch is where
+     * root always lands, and the page's note must not call it a
+     * fallback. */
+    if (n > 0 && from_machine != NULL && !real_user_is_root())
         *from_machine = 1;
     return n;
 }
@@ -5509,8 +5589,51 @@ vlhe_font_dirs(char out[][VLHE_PATH_MAX], int max)
         extra = sep + 1;
     }
 
+    /*
+     * THE MACHINE'S FONTS' FOLDERS, FOR EVERYONE - 2026-10-08, the Red
+     * Hat 6 guest: root had added /home/nova/sf2 to ITS search list and
+     * set DefaultFont0 there, and every other account's Sound Fonts
+     * page said "No SoundFonts found" - [Fonts] Search is per user,
+     * and the only folder that held the font the synth was playing
+     * was in root's. The machine's default fonts are the machine's
+     * (design/54 D15), so the folders they live in are searched as the
+     * fixed folders are, by every account. Deduplicated against what is
+     * already listed.
+     */
+    {
+        int k;
+
+        for (k = 0; k < 2 && n < max; k++) {
+            char key[32], dir[VLHE_PATH_MAX];
+            const char *p, *slash;
+            size_t len;
+            int dup = 0;
+
+            sprintf(key, "DefaultFont%d", k);
+            p = vlhe_conf_get(&cfg_sys, "Midi Settings", key, "");
+            slash = strrchr(p, '/');
+            if (p[0] != '/' || slash == NULL)
+                continue;
+            len = (size_t) (slash - p);
+            if (len == 0)
+                len = 1;                /* a font in / - its folder is / */
+            if (len >= sizeof dir)
+                continue;
+            memcpy(dir, p, len);
+            dir[len] = '\0';
+            for (i = 0; i < n; i++)
+                if (strcmp(out[i], dir) == 0)
+                    dup = 1;
+            if (!dup) {
+                strcpy(out[n], dir);
+                n++;
+            }
+        }
+    }
+
     for (i = 0; i < 3 && n < max; i++) {
         const char *d = vlhe_fontscan_defaults[i];
+        int k, dup = 0;
 
         if (d[0] == '~' && d[1] == '/') {
             if (home == NULL ||
@@ -5521,7 +5644,49 @@ vlhe_font_dirs(char out[][VLHE_PATH_MAX], int max)
             strncpy(out[n], d, VLHE_PATH_MAX - 1);
             out[n][VLHE_PATH_MAX - 1] = '\0';
         }
-        n++;
+        for (k = 0; k < n; k++)
+            if (strcmp(out[k], out[n]) == 0)
+                dup = 1;
+        if (!dup)
+            n++;
+    }
+    return n;
+}
+
+/*
+ * THE MACHINE'S FONTS' FOLDERS ALONE - what the Sound Fonts page lists
+ * beside the fixed folders as always searched. The same two keys as
+ * above; 0 when neither is set.
+ */
+int
+vlhe_machine_font_dirs(char out[][VLHE_PATH_MAX], int max)
+{
+    int n = 0, k;
+
+    load_config();
+    for (k = 0; k < 2 && n < max; k++) {
+        char key[32];
+        const char *p, *slash;
+        size_t len;
+        int i, dup = 0;
+
+        sprintf(key, "DefaultFont%d", k);
+        p = vlhe_conf_get(&cfg_sys, "Midi Settings", key, "");
+        slash = strrchr(p, '/');
+        if (p[0] != '/' || slash == NULL)
+            continue;
+        len = (size_t) (slash - p);
+        if (len == 0)
+            len = 1;
+        if (len >= VLHE_PATH_MAX)
+            continue;
+        memcpy(out[n], p, len);
+        out[n][len] = '\0';
+        for (i = 0; i < n; i++)
+            if (strcmp(out[i], out[n]) == 0)
+                dup = 1;
+        if (!dup)
+            n++;
     }
     return n;
 }
@@ -6030,21 +6195,77 @@ vlhe_set_midiopts(const struct vlhe_midiopts *in)
  * since "not running" and "running and said no" want different
  * messages.
  */
+/* A FONT AS THE SYNTH REPORTS IT, LESS ITS @BANK - `get fonts' gives
+ * the song font as PATH@1, which `vlhe login''s font_base() strips the
+ * same way before comparing. */
+static void
+synth_font_base(char *s)
+{
+    char *at = strrchr(s, '@');
+
+    if (at != NULL && at > s && at[1] >= '0' && at[1] <= '9')
+        *at = '\0';
+}
+
+/*
+ * THE FONTS, IF THEY ARE NOT ALREADY WHAT IT PLAYS - design/58 2d, the
+ * user 2026-10-17: "Apply should be able to change the fonts". The
+ * fonts are the presser's (vlhe_fonts_effective() - their own, else the
+ * machine's; root's are the machine's), the decision `vlhe login'
+ * makes. Unchanged fonts send nothing, so Apply never restarts the
+ * synth for nothing. Returns 1 when a switch was sent, 0 when none was
+ * needed or possible, -1 when the synth refused it.
+ */
+static int
+apply_synth_fonts(void)
+{
+    struct vlhe_font f[2];
+    char r0[VLHE_PATH_MAX], r1[VLHE_PATH_MAX], why[320];
+    const char *w0 = "", *w1 = "";
+    int  n, i, st;
+
+    n = vlhe_fonts_effective(f, 2, NULL);
+    for (i = 0; i < n; i++) {
+        if (f[i].bank == 0 && w0[0] == '\0')
+            w0 = f[i].path;
+        else if (f[i].bank == 1 && w1[0] == '\0')
+            w1 = f[i].path;
+    }
+    if (w0[0] == '\0')
+        return 0;               /* no General MIDI font set: keep what plays */
+    if (!vlhe_synth_running_fonts(r0, r1, (int) sizeof r0))
+        return 0;
+    synth_font_base(r1);
+    if (strcmp(r0, w0) == 0 && strcmp(r1, w1) == 0)
+        return 0;
+    st = vlhe_synth_switch_fonts(f, n, why, (int) sizeof why);
+    return st == 0 ? 1 : (st > 0 ? -1 : 0);
+}
+
 int
-vlhe_apply_synth(void)
+vlhe_apply_synth(int *fonts_switched)
 {
     struct vlhe_synth sy;
     char  req[128], rep[VMIDID_CTL_LINE];
     int   bad = 0;
 
+    if (fonts_switched != NULL)
+        *fonts_switched = 0;
+
     if (vlhe_synth(&sy) != 0)
-        return -1;
+        return VLHE_APPLY_NOT_RUNNING;
+
+    /* MAY THIS USER WRITE THE CHANNEL? The button needs no root since
+     * 2026-10-17, so a user outside the vlhe group (or a portable
+     * copy's root-run synth) must hear that, not "not running". */
+    if (vlhe_synth_reachable() < 0)
+        return VLHE_APPLY_DENIED;
 
     /* IS IT THERE AT ALL? One cheap request that changes nothing,
      * so a stopped daemon is reported as such rather than as six
      * failed settings. */
     if (vmidi_request("ping", rep, sizeof rep) != 0)
-        return -1;
+        return VLHE_APPLY_NOT_RUNNING;
 
     sprintf(req, "set voices %d", sy.voices);
     if (vmidi_request(req, rep, sizeof rep) != 0
@@ -6119,6 +6340,18 @@ vlhe_apply_synth(void)
         sprintf(req, "set rate %d", sy.rate);
         if (vmidi_request(req, rep, sizeof rep) != 0
             || strncmp(rep, "ok", 2) != 0)
+            bad++;
+    }
+
+    /* THE FONTS AFTER EVERYTHING ELSE: the switch restarts the synth at
+     * its next pause, and it carries the settings in force at that
+     * moment - so they must already be set (vmidid_args.h). */
+    {
+        int fs = apply_synth_fonts();
+
+        if (fs > 0 && fonts_switched != NULL)
+            *fonts_switched = 1;
+        else if (fs < 0)
             bad++;
     }
 
@@ -6873,4 +7106,200 @@ const char *
 vlhe_backend_name(void)
 {
     return "real";
+}
+
+/* ------------------------------------------------------------------ */
+/* The measuring pieces - design/54 G25                                */
+/* ------------------------------------------------------------------ */
+
+/*
+ * A PORTABLE BUILD LOOKS IN ITS OWN tools/ AND NOWHERE ELSE (design/55
+ * 13f, as smf2wav_path() in the Render page does); an installed one
+ * looks where make install put them, then the two usual prefixes.
+ * The file must be there and, for the tool, runnable.
+ */
+static int
+measure_piece(const char *sub, const char *name, int exec, char *out, int max)
+{
+    static const char *const prefix[] = {
+#ifdef VLHE_DATADIR
+        VLHE_DATADIR,
+#endif
+        "/usr/share/vlhe",
+        "/usr/local/share/vlhe",
+        NULL
+    };
+    char path[VLHE_PATH_MAX];
+    struct stat st;
+    int i;
+
+    if (out == NULL || max <= 0)
+        return 0;
+    if (vlhe_self_is_trial()) {
+        char dir[VLHE_PATH_MAX];
+
+        if (!vlhe_self_subdir("Tools", dir, sizeof dir)
+            || strlen(dir) + strlen(name) + 2 > sizeof path)
+            return 0;
+        sprintf(path, "%s/%s", dir, name);
+        if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)
+            || access(path, exec ? X_OK : R_OK) != 0
+            || (int) strlen(path) >= max)
+            return 0;
+        strcpy(out, path);
+        return 1;
+    }
+    for (i = 0; prefix[i] != NULL; i++) {
+        if (strlen(prefix[i]) + strlen(sub) + strlen(name) + 3 > sizeof path)
+            continue;
+        sprintf(path, "%s%s/%s", prefix[i], sub, name);
+        if (stat(path, &st) == 0 && S_ISREG(st.st_mode)
+            && access(path, exec ? X_OK : R_OK) == 0
+            && (int) strlen(path) < max) {
+            strcpy(out, path);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int
+vlhe_measure_tool_path(char *out, int max)
+{
+    return measure_piece("/tools", "synthcost", 1, out, max);
+}
+
+int
+vlhe_measure_data_path(const char *name, char *out, int max)
+{
+    if (name == NULL || name[0] == '\0' || strchr(name, '/') != NULL)
+        return 0;
+    return measure_piece("", name, 0, out, max);
+}
+
+int
+vlhe_measure_spawn(const char *font, int confirm, int *outfd)
+{
+    int   fd[2];
+    pid_t pid;
+
+    if (outfd == NULL || font == NULL || pipe(fd) != 0)
+        return -1;
+    pid = fork();
+    if (pid < 0) {
+        close(fd[0]); close(fd[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        int null = open("/dev/null", O_WRONLY);
+
+        close(fd[0]);
+        dup2(fd[1], 1);
+        close(fd[1]);
+        if (null >= 0) { dup2(null, 2); if (null > 2) close(null); }
+        if (confirm)
+            execl("/proc/self/exe", "vlhe", "measure", "-m", "-c", "-f", font,
+                  (char *) 0);
+        else
+            execl("/proc/self/exe", "vlhe", "measure", "-m", "-f", font,
+                  (char *) 0);
+        _exit(127);
+    }
+    close(fd[1]);
+    *outfd = fd[0];
+    return (int) pid;
+}
+
+/* ------------------------------------------------------------------ */
+/* The running synth's fonts - design/58                               */
+/* ------------------------------------------------------------------ */
+
+int
+vlhe_synth_reachable(void)
+{
+    const char *p = vmidid_ctl_fifo();
+    struct stat sb;
+
+    if (lstat(p, &sb) != 0 || !S_ISFIFO(sb.st_mode))
+        return 0;
+    return access(p, W_OK) == 0 ? 1 : -1;
+}
+
+int
+vlhe_synth_running_fonts(char *f0, char *f1, int max)
+{
+    char reply[VMIDID_CTL_LINE];
+    char *p, *sp;
+
+    if (f0 == NULL || f1 == NULL || max <= 0)
+        return 0;
+    f0[0] = f1[0] = '\0';
+    if (vmidi_request("get fonts", reply, sizeof reply) != 0)
+        return 0;
+    if (strncmp(reply, "ok fonts", 8) != 0)
+        return 0;
+    p = reply + 8;
+    while (*p == ' ')
+        p++;
+    /* Two paths at most, the second after a single space - the daemon
+     * prints them so; a path with a space in it is the one case this
+     * cannot split, and then both land in f0, which only makes the
+     * comparison say "different" and the switch happen. */
+    sp = strchr(p, ' ');
+    if (sp != NULL) {
+        *sp = '\0';
+        strncpy(f1, sp + 1, (size_t) max - 1);
+        f1[max - 1] = '\0';
+    }
+    strncpy(f0, p, (size_t) max - 1);
+    f0[max - 1] = '\0';
+    return 1;
+}
+
+int
+vlhe_synth_switch_fonts(const struct vlhe_font *in, int n, char *why, int max)
+{
+    char req[VMIDID_CTL_LINE], reply[VMIDID_CTL_LINE];
+    const char *gm = NULL, *song = NULL;
+    int i;
+
+    if (why != NULL && max > 0)
+        why[0] = '\0';
+    for (i = 0; i < n; i++) {
+        if (in[i].path[0] == '\0')
+            continue;
+        if (in[i].bank == 0 && gm == NULL)
+            gm = in[i].path;
+        else if (in[i].bank == 1 && song == NULL)
+            song = in[i].path;
+    }
+    if (gm == NULL) {
+        if (why != NULL && max > 0)
+            strncpy(why, "no General MIDI font to switch to", (size_t) max - 1);
+        return 1;
+    }
+    sprintf(req, "set font0 %.300s", gm);
+    if (vmidi_request(req, reply, sizeof reply) != 0)
+        return -1;
+    if (strncmp(reply, "ok", 2) != 0) {
+        if (why != NULL && max > 0) { strncpy(why, reply, (size_t) max - 1); why[max - 1] = '\0'; }
+        return 1;
+    }
+    if (song != NULL)
+        sprintf(req, "set font1 %.290s@1", song);
+    else
+        strcpy(req, "set font1 -");
+    if (vmidi_request(req, reply, sizeof reply) != 0)
+        return -1;
+    if (strncmp(reply, "ok", 2) != 0) {
+        if (why != NULL && max > 0) { strncpy(why, reply, (size_t) max - 1); why[max - 1] = '\0'; }
+        return 1;
+    }
+    if (vmidi_request("set fonts apply", reply, sizeof reply) != 0)
+        return -1;
+    if (strncmp(reply, "ok", 2) != 0) {
+        if (why != NULL && max > 0) { strncpy(why, reply, (size_t) max - 1); why[max - 1] = '\0'; }
+        return 1;
+    }
+    return 0;
 }

@@ -148,6 +148,19 @@ The Kernel that started this project rests on a USB backport patch for 2.2.16
 whose page is now reachable only through the Internet Archive:
 https://web.archive.org/web/20010124002200/http://www.suse.cz/development/usb-backport/
 
+The benchmark font `vlhe measure' times the synth on (data/bench.sf2)
+is VLHE's own - one looped waveform written by
+vmidi/synth/tests/mkbench.py - as are the chord fixtures beside it.
+
+The test piece its confirmation renders (data/measure.mid) is cut
+from gmstriving.mid, a General MIDI conversion of STRIVING.MID, the
+demo that shipped with the Gravis UltraSound, as distributed with
+playmidi 2.3 (Debian package playmidi 2.3-25, debian/examples). Its
+author is not named in either place. It was chosen because it is
+the hardest piece this synth has been measured on - the cut is its
+opening and closing passages, 23 seconds, made by
+vmidi/synth/tests/midicut.py.
+
 
 People
 ------

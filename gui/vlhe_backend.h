@@ -915,6 +915,11 @@ struct vlhe_component {
      * /etc/init.d, modelled on kerneld - so a GUI button would be a
      * second path to the same thing.
      *
+     * SINCE 2026-10-17 A LOADED MODULE'S ROW HAS RELOAD (design/54
+     * G26) - the Status page decides that from the row's kind and
+     * state, so no field here. What follows is the record of why a
+     * reload was once dropped.
+     *
      * RESTART IS THE ONLY VERB, and a `can_reload' was tried and
      * dropped. design/09 wants /etc/init.d/skeleton's `reload)' case
      * BUILT - "it would let the GUI apply a config change without
@@ -927,10 +932,22 @@ struct vlhe_component {
 
 int vlhe_components(struct vlhe_component *out, int max);
 
-/* Restart one daemon by name - stop it and start it again. Returns 0,
- * or -1 with the reason left to the caller to report - the likely ones
- * being "not running", "needs root" and "it did not come back". */
+/* Restart one daemon by name - stop it and start it again, THE DAEMON
+ * ONLY since 2026-10-17 (design/54 G26): its module, nodes and the trace
+ * capture are left alone. Returns 0, or -1 with the reason left to the
+ * caller to report - the likely ones being "needs root" and "it did not
+ * come back". */
 int vlhe_restart(const char *name);
+
+/*
+ * RELOAD ONE COMPONENT BY ITS MODULE'S NAME - "vsound", "vmidi" or
+ * "vdisc" (design/54 G26, 2026-10-17): stop the daemon, rmmod, insmod,
+ * start - what Restart did until that date, for a module in a bad
+ * state. 0 reloaded; 1 the module would not unload (something has it
+ * open) and the daemon was started again with the module as it was;
+ * -1 it failed. The trace capture is resumed in the same run.
+ */
+int vlhe_reload(const char *module);
 
 /*
  * DOES THIS DAEMON CARE WHAT IS ON THAT PAGE? - 2026-09-27.
@@ -1583,6 +1600,10 @@ int vlhe_set_render(const struct vlhe_render *in);
 #define VLHE_MAX_FONTDIRS 8
 
 int vlhe_font_dirs(char out[][VLHE_PATH_MAX], int max);
+/* The folders the machine's DefaultFont0/1 live in - searched by every
+ * account since 2026-10-08 (vlhe_font_dirs() includes them), and shown
+ * beside the fixed folders as always searched. 0 when neither is set. */
+int vlhe_machine_font_dirs(char out[][VLHE_PATH_MAX], int max);
 
 /* Add or remove a search directory. Persisted in the config; the
  * defaults cannot be removed, only added to. */
@@ -1658,10 +1679,22 @@ int vlhe_set_synth(const struct vlhe_synth *in);
  * silences whatever is playing.
  *
  *   >= 0   how many settings the daemon REFUSED (0 is success)
- *   -1     the daemon could not be reached at all
+ *   -1     the daemon is not running (VLHE_APPLY_NOT_RUNNING)
+ *   -2     it is running and this user may not write its control
+ *          channel - not in the vlhe group, or a portable copy whose
+ *          synth runs as root (VLHE_APPLY_DENIED, 2026-10-17, when the
+ *          button stopped needing root)
  *
  * THE CALLER MUST DISTINGUISH THOSE. "vmidid is not running" and
  * "vmidid said no to two of them" want different messages.
+ *
+ * AND THE FONTS, SINCE 2026-10-17 (design/58 2d): those of the person
+ * pressing it - vlhe_fonts_effective(), what the load plan would start
+ * the synth with - sent only when they differ from what it plays, and
+ * applied at its next pause (it restarts itself, keeping the settings
+ * in force - vmidid_args.h). *fonts_switched, when not NULL, is set to
+ * 1 when a switch was sent, 0 otherwise; a font the synth refuses
+ * counts as one refused setting.
  *
  * AND ONE SETTING DOES NOT TAKE EFFECT AT ONCE: the rate is
  * DEFERRED to the daemon's next release - 3 s of silence by
@@ -1669,7 +1702,54 @@ int vlhe_set_synth(const struct vlhe_synth *in);
  * tail and leave sounding voices at the old rate. design/43 6b3
  * says the GUI must show which settings wait; this is the only one.
  */
-int vlhe_apply_synth(void);
+#define VLHE_APPLY_NOT_RUNNING  (-1)
+#define VLHE_APPLY_DENIED       (-2)
+int vlhe_apply_synth(int *fonts_switched);
+
+/*
+ * THE RUNNING SYNTH'S FONTS, AND A SWITCH - design/58 2a/2b. `vlhe
+ * login' sends the user's fonts to the synth as they log in, and the
+ * Status page's Apply settings does too since 2026-10-17 (2d). vlhe_synth_running_fonts()
+ * asks `get fonts': 1 and the two paths (empty when none), 0 when the
+ * synth is not running. vlhe_synth_switch_fonts() sends `set font0',
+ * `set font1' and `set fonts apply': 0 when the synth took them (it
+ * restarts itself at its next pause), -1 when it is not running, 1
+ * when it refused one, with `why' saying which and why.
+ */
+int vlhe_synth_running_fonts(char *f0, char *f1, int max);
+/* CAN THIS USER REACH THE SYNTH'S CONTROL CHANNEL? 1 yes; 0 no channel
+ * (the synth is not running); -1 the channel is there and this user
+ * may not write it (not in the vlhe group, or its mode is wrong) -
+ * `vlhe login' says which, where it once called both "not running". */
+int vlhe_synth_reachable(void);
+int vlhe_synth_switch_fonts(const struct vlhe_font *in, int n, char *why, int max);
+
+/*
+ * WHERE THE MEASURING PIECES ARE - design/54 G25, vlhe_measure.h. The
+ * tool is `synthcost' (tools/ in a portable folder, $(datadir)/tools
+ * installed) and the data files are `bench.sf2', `bench-64.mid',
+ * `bench-32.mid', `bench-16.mid' (the cost curve) and `measure.mid'
+ * (the confirmation piece) - tools/ portable, $(datadir) installed.
+ * Each returns 1 and fills `out', or 0 when it is not there - the real
+ * backend looks on disk; the fake one names a script that plays a
+ * machine (host/fake-synthcost.sh, VLHE_FAKE_MACHINE) and the source
+ * tree's data/.
+ */
+int vlhe_measure_tool_path(char *out, int max);
+int vlhe_measure_data_path(const char *name, char *out, int max);
+
+/*
+ * START `vlhe measure -m' AS A CHILD, its stdout on a pipe - what the
+ * control centre's Measure dialog reads. `font' is passed as -f;
+ * `confirm' adds -c, the run of the piece on that font after the bench.
+ * Returns the pid with `*outfd' the read end, or -1 (nothing started,
+ * `*outfd' untouched). The real one runs this very binary again
+ * (/proc/self/exe, as the trace capture does); the fake runs
+ * host/fake-measure.sh, which runs the fake GUI under the loader the
+ * rig uses. The caller reaps the pid and may signal it - that pid and
+ * no other (CLAUDE.md section 1).
+ */
+int vlhe_measure_spawn(const char *font, int confirm, int *outfd);
 
 /* vmidi.o's own parameter. Same shape as the CD's major: a number
  * whose wrong value breaks somebody's card. 15 collides with

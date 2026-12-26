@@ -63,6 +63,7 @@ struct comprow {
     GtkWidget *state;
     GtkWidget *detail;
     GtkWidget *load;
+    GtkWidget *reload;      /* a loaded module's row, design/54 G26 */
     GtkWidget *apply;
     GtkWidget *restart;
     char       id[VLHE_NAME_MAX];
@@ -194,6 +195,7 @@ static void refresh(void)
             gtk_widget_hide(g_row[i].state);
             gtk_widget_hide(g_row[i].detail);
             gtk_widget_hide(g_row[i].load);
+            gtk_widget_hide(g_row[i].reload);
             gtk_widget_hide(g_row[i].apply);
             gtk_widget_hide(g_row[i].restart);
             continue;
@@ -263,6 +265,20 @@ static void refresh(void)
             gtk_widget_hide(g_row[i].load);
 
         /*
+         * RELOAD IN LOAD'S PLACE WHILE THE MODULE IS LOADED - design/54
+         * G26, 2026-10-17. Restart is the daemon alone now (design/09:
+         * "without rmmod"); a module in a bad state is reloaded here -
+         * daemon, rmmod, insmod, daemon - which is what Restart did
+         * before. One button per module row either way: Load when it is
+         * not loaded, Reload when it is.
+         */
+        if (c[i].kind == VLHE_COMP_MODULE && c[i].present
+            && row_scope(c[i].name) >= 0)
+            gtk_widget_show(g_row[i].reload);
+        else
+            gtk_widget_hide(g_row[i].reload);
+
+        /*
          * APPLY SETTINGS - ON THE SYNTH'S ROW, AND ONLY WHILE IT IS
          * RUNNING.
          *
@@ -289,12 +305,23 @@ static void refresh(void)
          * the Load/Unload pair below was grey with a sidebar note
          * saying why. The same rule, in the same refresh, so Modify
          * re-applies it the same way: CAN ACT, not "is euid 0 now".
+         *
+         * EXCEPT APPLY SETTINGS, SINCE 2026-10-17 (the user: lift the
+         * gate completely). It writes lines to the synth's control
+         * FIFO and nothing else - no insmod, no node, no system file -
+         * and the synth is a user-space process that checks every
+         * value. The FIFO is vlhe:vlhe 0660, so the real boundary is
+         * the vlhe group, which `vlhe login' and `vlhe reload' already
+         * use without root. A user it cannot reach (not in the group,
+         * or a portable copy whose synth runs as root) is told so on
+         * the press. design/49 T1 records the exception.
          */
         {
             gint on = vlhe_priv_can_act() ? TRUE : FALSE;
 
             gtk_widget_set_sensitive(g_row[i].load, on);
-            gtk_widget_set_sensitive(g_row[i].apply, on);
+            gtk_widget_set_sensitive(g_row[i].reload, on);   /* rmmod */
+            gtk_widget_set_sensitive(g_row[i].apply, TRUE);
             gtk_widget_set_sensitive(g_row[i].restart, on);
         }
 
@@ -1295,17 +1322,34 @@ static void run_plan(int unload, int only, int forced)
     if (nfailed != 0) {
         FILE *in = fopen(path, "r");
         char  last[256];
+        char  said[256];        /* the first daemon's own reason */
         char  msg[320];
 
         last[0] = '\0';
+        said[0] = '\0';
         if (in != NULL) {
             char line[256];
 
             while (fgets(line, sizeof line, in) != NULL) {
                 char *nl = strchr(line, '\n');
+                char  who[64];
+                const char *text;
 
                 if (nl != NULL)
                     *nl = '\0';
+                /*
+                 * A DAEMON THAT WOULD NOT START SAYS WHY, and the run
+                 * copies its words in as "<name> said: ..." (design/36
+                 * row 215). The FIRST such line is the reason to show:
+                 * the last line of the box is often another
+                 * component's, after the one that failed. Said here
+                 * because an installed copy hides the box by default.
+                 */
+                if (said[0] == '\0'
+                    && vlhe_apply_said_line(line, who, (int) sizeof who,
+                                            &text))
+                    sprintf(said, FMT_STATUS_DAEMON_DID_NOT_START, who,
+                            text);
                 if (line[0] != '\0') {
                     /* THE RUN WRITES IN THE SIMULATION'S VOCABULARY
                      * since 2026-10-01 - a command, or a `#' comment
@@ -1330,7 +1374,11 @@ static void run_plan(int unload, int only, int forced)
          * user needs is HOW MANY components failed and what the last
          * thing said - the step number stays out of it.
          */
-        if (nfailed == 1 && last[0] != '\0')
+        if (nfailed == 1 && said[0] != '\0')
+            sprintf(msg, "%.300s", said);
+        else if (said[0] != '\0')
+            sprintf(msg, FMT_STATUS_COMPONENTS_FAILED_SAID, nfailed, said);
+        else if (nfailed == 1 && last[0] != '\0')
             sprintf(msg, FMT_STATUS_ONE_COMPONENT_FAILED, last);
         else if (nfailed == 1)
             strcpy(msg, FMT_STATUS_ONE_COMPONENT_FAILED_SEE_2);
@@ -2024,12 +2072,16 @@ static void on_row_load(GtkWidget *w, gpointer data)
 static void on_apply_settings(GtkWidget *w, gpointer data)
 {
     struct comprow *r = (struct comprow *) data;
-    int             rc;
+    int             rc, fonts = 0;
     char            msg[160];
 
     (void)w;
 
-    rc = vlhe_apply_synth();
+    rc = vlhe_apply_synth(&fonts);
+    if (rc == VLHE_APPLY_DENIED) {
+        report(STR_STATUS_MSG_APPLY_DENIED);
+        return;
+    }
     if (rc < 0) {
         sprintf(msg, FMT_STATUS_NOT_RUNNING_NOTHING_APPLY, r->id);
         report(msg);
@@ -2040,7 +2092,58 @@ static void on_apply_settings(GtkWidget *w, gpointer data)
         report(msg);
         return;
     }
-    report(STR_STATUS_MSG_SETTINGS_APPLIED_SAMPLE_RATE);
+    /* A FONT SWITCH LANDS AT THE NEXT PAUSE, like the rate, and says
+     * so - the synth restarts itself then, keeping these settings. */
+    report(fonts ? STR_STATUS_MSG_SETTINGS_APPLIED_FONTS
+                 : STR_STATUS_MSG_SETTINGS_APPLIED_SAMPLE_RATE);
+}
+
+/* THE DAEMON A MODULE'S ROW BELONGS WITH - for the unsaved-settings
+ * question, which is asked by the daemon's name (the pages it reads). */
+static const char *module_daemon(const char *module)
+{
+    if (strcmp(module, "vsound") == 0) return "vsoundd";
+    if (strcmp(module, "vmidi") == 0)  return "vmidid";
+    if (strcmp(module, "vdisc") == 0)  return "vdiscd";
+    return module;
+}
+
+/*
+ * RELOAD A MODULE AND ITS DAEMON - design/54 G26, section 9c item 2,
+ * 2026-10-17: what Restart did until that date, under its own name, for
+ * a module in a bad state. A module something has open will not unload;
+ * the daemon is brought back all the same and the line says so, naming
+ * what holds it when that can be found (item 3).
+ */
+static void on_row_reload(GtkWidget *w, gpointer data)
+{
+    struct comprow *r = (struct comprow *) data;
+    char msg[320], who[200];
+    int  rc;
+
+    (void)w;
+
+    if (g_before_restart_cb != NULL
+        && !g_before_restart_cb(module_daemon(r->id)))
+        return;
+    report(STR_STATUS_MSG_RELOADING);
+    while (gtk_events_pending())
+        gtk_main_iteration();
+    rc = vlhe_reload(r->id);
+    if (rc < 0) {
+        sprintf(msg, FMT_STATUS_COULD_NOT_RELOAD, r->id);
+    } else if (rc > 0) {
+        who[0] = '\0';
+        (void) vlhe_module_holders(r->id, who, (int) sizeof who);
+        if (who[0] != '\0')
+            sprintf(msg, FMT_STATUS_RELOAD_IN_USE_BY, r->id, who);
+        else
+            sprintf(msg, FMT_STATUS_RELOAD_IN_USE, r->id);
+    } else {
+        sprintf(msg, FMT_STATUS_RELOADED, r->id);
+    }
+    report(msg);
+    refresh();
 }
 
 static void on_restart(GtkWidget *w, gpointer data)
@@ -2134,6 +2237,15 @@ static void build_row(struct comprow *r, GtkWidget *parent)
     gtk_signal_connect(GTK_OBJECT(r->load), "clicked",
                        GTK_SIGNAL_FUNC(on_row_load), r);
     gtk_box_pack_start(GTK_BOX(hbox), r->load, FALSE, FALSE, 0);
+
+    /* RELOAD, IN THE SAME PLACE - shown when Load is not (design/54
+     * G26). RESTART'S WIDTH, 85 - the user, 2026-10-17: "the reload
+     * buttons should be the same size as the restart buttons". */
+    r->reload = vlhe_tipped(gtk_button_new_with_label(STR_STATUS_BTN_RELOAD), STR_STATUS_BTN_RELOAD_TIP);
+    gtk_widget_set_usize(r->reload, 85, -1);
+    gtk_signal_connect(GTK_OBJECT(r->reload), "clicked",
+                       GTK_SIGNAL_FUNC(on_row_reload), r);
+    gtk_box_pack_start(GTK_BOX(hbox), r->reload, FALSE, FALSE, 0);
 
 
     /*

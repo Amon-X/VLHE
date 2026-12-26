@@ -4156,6 +4156,75 @@ render_shed_tails(render_state *r, int n)
     return done;
 }
 
+/*
+ * END THE VOICES ABOVE A LOWERED LIMIT - 2026-10-16 (design/21 16b).
+ * render_set_max_voices() ends nothing already sounding, so under a
+ * held pedal a cut changed nothing: the Tyan at 11025 kept ~430 voices
+ * sounding against a limit of 423 with its buffer empty for 70 s
+ * (tests/logs/2026-10-16-tyan-test-t5f70d9b2). This ends the excess the
+ * way render_shed_tails() ends a tail - a 10 ms fade from wherever the
+ * level is: release tails first, then voices held ONLY by the sustain
+ * pedal, quietest first. Never drums, never a key that is down - as
+ * TiMidity's voice_decrement_conservative() (playmidi.c:3375) takes
+ * sustained voices and protects only keys ON. Voices already being shed
+ * do not count. Returns how many it ended.
+ */
+int
+render_shed_to(render_state *r, int limit)
+{
+    long fast = r->rate / 100 > 0 ? r->rate / 100 : 1;   /* 10 ms */
+    int  i, live = 0, done;
+
+    for (i = 0; i < r->nalloc; i++)
+        if (r->voices[i].active && !r->voices[i].shed)
+            live++;
+    if (live <= limit)
+        return 0;
+    done = render_shed_tails(r, live - limit);
+
+    while (live - done > limit) {
+        int best = -1;
+
+        for (i = 0; i < r->nalloc; i++) {
+            render_voice *v = &r->voices[i];
+
+            if (!v->active || v->shed || !v->held
+                || v->stage >= ST_RELEASE || r->chan[v->channel].drum)
+                continue;
+            if (best < 0 || v->env_level < r->voices[best].env_level)
+                best = i;
+        }
+        if (best < 0)
+            break;
+        {
+            render_voice *v = &r->voices[best];
+
+            voice_release(v);           /* into its release, as a lift
+                                         * of the pedal would put it */
+            v->held     = 0;
+            v->env_rate = env_decay_drop(fast);
+            v->env_sub  = v->env_level << ENV_SUBBITS;
+            if (v->env_count > fast)
+                v->env_count = fast;
+            v->shed = 1;
+        }
+        r->pedal_shed++;
+        done++;
+    }
+    return done;
+}
+
+/*
+ * HELD MEANS A KEY DOWN, NOT A PEDAL - 2026-10-15 (design/21 16b).
+ * Automatic voices never cut below this count. It counted a voice the
+ * SUSTAIN PEDAL kept (note_off sets `held' and leaves it in its sustain
+ * stage) the same as a key down, so on a piece whose pedal is never
+ * lifted the count was nearly every voice: the Tyan stopped at 444 with
+ * its channel empty (tests/logs/2026-10-15-tyan-test-ta56ed5c8). TiMidity,
+ * the model, protects only keys ON - voice_decrement_conservative()
+ * (playmidi.c:3375) takes SUSTAINED voices, quietest first. The steal
+ * that follows a cut already takes pedal-only voices first.
+ */
 void
 render_voice_counts(const render_state *r, int *active, int *held)
 {
@@ -4165,7 +4234,7 @@ render_voice_counts(const render_state *r, int *active, int *held)
         if (!r->voices[i].active)
             continue;
         a++;
-        if (r->voices[i].stage < ST_RELEASE || r->voices[i].held)
+        if (r->voices[i].stage < ST_RELEASE && !r->voices[i].held)
             h++;
     }
     if (active != NULL)

@@ -325,6 +325,24 @@ int vlhe_capture_end(FILE *out);
 /* The ring reader alone (`vlhe trace'), stopped before the first rmmod
  * of an unload - the runner calls it; 1 if one was stopped. */
 int vlhe_capture_ring_end(FILE *out);
+/* After a per-daemon Restart: start the ring reader again, appending to
+ * the run the capture was in. 1 when started, 0 when there was nothing
+ * to resume (tracing off, a reader still running, no run). */
+int  vlhe_capture_resume(FILE *out);
+
+/*
+ * WHAT HOLDS A MODULE - design/54 G26 section 9c item 3, 2026-10-17
+ * (design/32 gap 4: "`unload.sh` names the process"). For "vsound",
+ * "vmidi" or "vdisc": every process with one of its devices or its
+ * trace file open, as "kmid (pid 812), playmidi (pid 900)" in `out';
+ * returns how many. vsound: its /dev/dspN; vmidi: /dev/vmidi and the
+ * sequencer nodes a player reaches it through (/dev/sequencer,
+ * /dev/music); vdisc: /dev/vdiscN and /dev/vdiscctl; each its
+ * /proc/<module>-trace. Compared by stat(), so 2.2's fd links need no
+ * parsing. Other users' processes are seen only by root - which is who
+ * reloads and unloads. 0 and an empty `out' when none is found.
+ */
+int  vlhe_module_holders(const char *module, char *out, int max);
 
 /*
  * IS THIS THE RIGHT MACHINE? design/33 section 1d makes this a
@@ -539,6 +557,31 @@ int  vlhe_apply_run_for_test(const char *cmd, int timeout_s);
 
 /* OUR DAEMONS' PROGRAM NAMES, NULL-terminated - design/54 D61. */
 const char *const *vlhe_apply_daemon_names(void);
+
+/*
+ * WHY A DAEMON WOULD NOT START, IN ITS OWN WORDS - design/36 row 215.
+ * A daemon that exits at start-up says why on stderr, which goes to
+ * DAEMON.LOG; the plan copies those lines into its progress as
+ *
+ *     #   vsoundd said: /dev/dsp0 plays 8-bit mono only - ...
+ *
+ * so the Load window shows them, and the status line takes the first.
+ *
+ * vlhe_apply_daemon_said(): from `text' (the log written since the
+ * daemon started), the LAST `max' lines that begin "<name>: ", less
+ * the prefix, skipping its "built ..." and "argv: ..." lines. Oldest
+ * first; returns how many.
+ *
+ * vlhe_apply_said_line(): 1 when `line' (a progress line, `#' and
+ * spaces allowed in front) is one of those - `name' gets the daemon's
+ * name, `*text' points at what it said.
+ */
+#define VLHE_SAID_MAX   200
+#define VLHE_SAID_LINES 3
+int vlhe_apply_daemon_said(const char *text, const char *name,
+                           char (*said)[VLHE_SAID_MAX], int max);
+int vlhe_apply_said_line(const char *line, char *name, int namemax,
+                         const char **text);
 
 /*
  * AT BOOT: finish a load that was never unloaded, before loading -

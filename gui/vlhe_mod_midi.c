@@ -46,6 +46,13 @@
 #include "vlhe_priv.h"       /* vlhe_priv_can_act */
 #include "vlhe_fontscan.h"   /* VLHE_N_FONTDIR_DEFAULTS, the defaults */
 #include "vlhe_mod_midi.h"
+#include "vlhe_measure.h"   /* Measure this machine - design/54 G25 */
+#include <unistd.h>
+#include <signal.h>
+#include <fcntl.h>
+#include <sys/types.h>
+#include <sys/time.h>
+#include <sys/wait.h>
 
 #define PAGE_FONTS      0
 #define PAGE_OPTIONS    1
@@ -828,10 +835,30 @@ static void
 fonts_sync_visibility(void)
 {
     if (g_font_none != NULL) {
-        if (g_navail == 0)
+        if (g_navail == 0) {
+            /* NAME THE MACHINE'S FONT WHEN THERE IS ONE and the scan
+             * still found nothing: its folder is searched (2026-10-08),
+             * so the file itself is missing or unreadable - say which,
+             * rather than "the synth needs one" about a synth that has
+             * one set. */
+            struct vlhe_font mf[VLHE_MAX_FONTS];
+            int from = 0;
+
+            if (vlhe_fonts_effective(mf, VLHE_MAX_FONTS, &from) > 0
+                && from && mf[0].path[0] != '\0') {
+                char msg[VLHE_PATH_MAX + 200];
+
+                sprintf(msg, FMT_MID_LABEL_NO_SOUNDFONTS_MACHINE_MISSING,
+                        mf[0].path);
+                gtk_label_set_text(GTK_LABEL(g_font_none), msg);
+            } else {
+                gtk_label_set_text(GTK_LABEL(g_font_none),
+                                   STR_MID_LABEL_NO_SOUNDFONTS_FOUND_SYNTH);
+            }
             gtk_widget_show(g_font_none);
-        else
+        } else {
             gtk_widget_hide(g_font_none);
+        }
     }
     if (g_font_have != NULL) {
         if (g_navail == 0)
@@ -1172,6 +1199,26 @@ static GtkWidget *build_fonts(void)
                 strcat(line, ", ");
             strcat(line, d);
         }
+        /* AND THE MACHINE'S FONTS' FOLDERS - searched for every account
+         * since 2026-10-08 (vlhe_font_dirs), so they are listed as
+         * always searched, after the fixed three. */
+        {
+            char mdirs[2][VLHE_PATH_MAX];
+            int  nm = vlhe_machine_font_dirs(mdirs, 2), k;
+
+            for (k = 0; k < nm; k++) {
+                int fixed = 0;
+
+                for (i = 0; i < VLHE_N_FONTDIR_DEFAULTS; i++)
+                    if (strcmp(vlhe_fontscan_defaults[i], mdirs[k]) == 0)
+                        fixed = 1;
+                if (fixed || strlen(line) + strlen(mdirs[k]) + 3 >= sizeof line)
+                    continue;
+                if (line[0] != '\0')
+                    strcat(line, ", ");
+                strcat(line, mdirs[k]);
+            }
+        }
         lab = gtk_label_new(line);
         gtk_misc_set_alignment(GTK_MISC(lab), 0.0, 0.5);
         vlhe_layout_wrap(lab);
@@ -1265,6 +1312,392 @@ static GtkWidget *build_fonts(void)
 /* ------------------------------------------------------------------ *
  * Options - the synth                                                 *
  * ------------------------------------------------------------------ */
+
+/* ------------------------------------------------------------------ */
+/* Measure this machine - design/54 G25                                */
+/* ------------------------------------------------------------------ */
+
+/*
+ * THE DIALOG RUNS `vlhe measure -m' AS A CHILD OF THIS BINARY - the
+ * same /proc/self/exe the trace capture uses (vlhe_apply.c) - and
+ * reads the lines vlhe_measure.h lists through a pipe with select(),
+ * pumping GTK between reads so the bar moves and Stop is seen within
+ * half a second. The procedure itself is vlhe_measure.c; this is the
+ * window around it, and the only thing it does on its own is put the
+ * recommendation into the page's four controls when asked.
+ *
+ * THE PID SIGNALLED IS THE ONE fork() RETURNED, in a local the child
+ * cannot reset, guarded on pid > 0 - CLAUDE.md section 1.
+ */
+static GtkWidget *g_meas_dlg;
+static GtkWidget *g_meas_bar;
+static GtkWidget *g_meas_status;
+static GtkWidget *g_meas_start;
+static GtkWidget *g_meas_stop;
+static GtkWidget *g_meas_use;
+static GtkWidget *g_meas_confirm;   /* the opt-in confirmation box */
+static int        g_meas_running;
+static int        g_meas_stop_asked;
+static int        g_meas_have;
+static int        g_meas_bench;     /* the run in progress is a bench run */
+static struct vlhe_measure_result g_meas_res;
+
+static void
+measure_status(const char *text)
+{
+    if (g_meas_status != NULL)
+        gtk_label_set_text(GTK_LABEL(g_meas_status), text);
+}
+
+static void
+measure_bar(int num, int den)
+{
+    gfloat f;
+
+    if (g_meas_bar == NULL)
+        return;
+    f = den > 0 ? (gfloat) num / (gfloat) den : 0.0;
+    if (f < 0.0) f = 0.0;
+    if (f > 1.0) f = 1.0;
+    gtk_progress_bar_update(GTK_PROGRESS_BAR(g_meas_bar), f);
+}
+
+/* ONE LINE FROM THE CHILD. */
+static void
+measure_line(const char *line, int *rate, int *voices, int *fx, int *run)
+{
+    char msg[900];
+    char fxw[8];
+
+    if (sscanf(line, "run %d rate=%d voices=%d fx=%7s", run, rate, voices, fxw) == 4) {
+        const char *bp = strstr(line, " bench=");
+
+        *fx = strcmp(fxw, "on") == 0;
+        g_meas_bench = bp != NULL && bp[7] == '1';
+        if (g_meas_bench)
+            sprintf(msg, FMT_MID_MEASURE_BENCH_RUN, *run, *voices,
+                    *fx ? STR_MID_MEASURE_ON : STR_MID_MEASURE_OFF);
+        else
+            sprintf(msg, FMT_MID_MEASURE_RUN, *run, *rate, *voices,
+                    *fx ? STR_MID_MEASURE_ON : STR_MID_MEASURE_OFF, 0, 23);
+        measure_status(msg);
+        measure_bar(0, 1);
+    } else if (strncmp(line, "second ", 7) == 0) {
+        int s, of;
+
+        if (sscanf(line + 7, "%d of %d", &s, &of) == 2) {
+            if (!g_meas_bench) {
+                sprintf(msg, FMT_MID_MEASURE_RUN, *run, *rate, *voices,
+                        *fx ? STR_MID_MEASURE_ON : STR_MID_MEASURE_OFF,
+                        s, of > 0 ? of : 23);
+                measure_status(msg);
+            }
+            measure_bar(s, of > 0 ? of : 23);
+        }
+    } else if (strncmp(line, "done ", 5) == 0) {
+        int n, fits, p99, worst;
+        const char *mp = strstr(line, " meanus=");
+
+        if (sscanf(line + 5, "%d fits=%d p99=%d worst=%d", &n, &fits, &p99, &worst) == 4) {
+            if (g_meas_bench)
+                sprintf(msg, FMT_MID_MEASURE_BENCH_DONE, n, *voices,
+                        *fx ? STR_MID_MEASURE_ON : STR_MID_MEASURE_OFF,
+                        mp != NULL ? atol(mp + 8) : 0L);
+            else
+                sprintf(msg, FMT_MID_MEASURE_DONE, n, *rate, *voices,
+                        *fx ? STR_MID_MEASURE_ON : STR_MID_MEASURE_OFF,
+                        fits ? STR_MID_MEASURE_KEEPS_UP : STR_MID_MEASURE_FALLS_BEHIND,
+                        p99);
+            measure_status(msg);
+            measure_bar(1, 1);
+        }
+    } else if (vlhe_measure_parse_recommend(line, &g_meas_res)) {
+        g_meas_have = 1;
+        if (g_meas_res.fits)
+            sprintf(msg, FMT_MID_MEASURE_RESULT_FITS,
+                    g_meas_res.voices, g_meas_res.rate,
+                    g_meas_res.rate == 44100 ? STR_MID_MEASURE_CD_QUALITY
+                    : g_meas_res.rate == 22050 ? STR_MID_MEASURE_HALF_CD_QUALITY
+                    : "",
+                    (g_meas_res.reverb || g_meas_res.chorus)
+                    ? STR_MID_MEASURE_WITH_EFFECTS
+                    : STR_MID_MEASURE_WITHOUT_EFFECTS);
+        else
+            sprintf(msg, FMT_MID_MEASURE_RESULT_MISSES,
+                    g_meas_res.voices, g_meas_res.rate);
+        if (g_meas_res.confirm == 1 && strlen(msg) + strlen(g_meas_res.font) + 60 < sizeof msg)
+            sprintf(msg + strlen(msg), FMT_MID_MEASURE_CONFIRMED, g_meas_res.font);
+        else if (g_meas_res.confirm == 2 && strlen(msg) + strlen(g_meas_res.font) + 90 < sizeof msg)
+            sprintf(msg + strlen(msg), FMT_MID_MEASURE_STEPPED_DOWN, g_meas_res.font);
+        else if (g_meas_res.confirm == -1 && strlen(msg) + 70 < sizeof msg)
+            strcat(msg, STR_MID_MEASURE_NOT_CONFIRMED);
+        if (strlen(msg) + 120 < sizeof msg)
+            sprintf(msg + strlen(msg), FMT_MID_MEASURE_RECOMMENDED,
+                    g_meas_res.rate, g_meas_res.voices,
+                    g_meas_res.reverb ? STR_MID_MEASURE_ON : STR_MID_MEASURE_OFF,
+                    g_meas_res.chorus ? STR_MID_MEASURE_ON : STR_MID_MEASURE_OFF);
+        measure_status(msg);
+    } else if (strncmp(line, "error ", 6) == 0) {
+        sprintf(msg, FMT_MID_MEASURE_ERROR, line + 6);
+        measure_status(msg);
+    }
+}
+
+static void
+measure_kill(pid_t pid, int *st)
+{
+    int i;
+
+    if (pid <= 0)
+        return;
+    kill(pid, SIGTERM);
+    for (i = 0; i < 20; i++) {
+        struct timeval tv;
+
+        if (waitpid(pid, st, WNOHANG) == pid)
+            return;
+        tv.tv_sec  = 0;
+        tv.tv_usec = 100000;
+        select(0, NULL, NULL, NULL, &tv);
+    }
+    kill(pid, SIGKILL);
+    waitpid(pid, st, 0);
+}
+
+static void
+on_measure_start(GtkWidget *w, gpointer data)
+{
+    char  font[VLHE_PATH_MAX];
+    int   fd[1], st = 0;
+    pid_t pid;
+    char  acc[1024];
+    int   alen = 0, eof = 0;
+    int   rate = 0, voices = 0, fx = 1, run = 0;
+
+    int   confirm;
+
+    (void) w;
+    (void) data;
+    if (g_meas_running)
+        return;
+    confirm = g_meas_confirm != NULL && GTK_TOGGLE_BUTTON(g_meas_confirm)->active;
+    /* THE FONT IS ONLY FOR THE CONFIRMATION - the bench needs none.
+     * Without one the measurement still runs; the result says it was
+     * not confirmed. */
+    if (!vlhe_measure_font(font, sizeof font))
+        font[0] = '\0';
+    /* THE CHILD IS THE BACKEND'S TO START (vlhe_measure_spawn): this
+     * binary again for real, the rig's loader line for the fake. */
+    pid = (pid_t) vlhe_measure_spawn(font, confirm && font[0] != '\0', &fd[0]);
+    if (pid <= 0) {
+        measure_status(STR_MID_MEASURE_COULD_NOT_START);
+        return;
+    }
+
+    g_meas_running    = 1;
+    g_meas_stop_asked = 0;
+    g_meas_have       = 0;
+    gtk_widget_set_sensitive(g_meas_start, FALSE);
+    gtk_widget_set_sensitive(g_meas_use, FALSE);
+    gtk_widget_set_sensitive(g_meas_stop, TRUE);
+    gtk_widget_show(g_meas_bar);
+    measure_bar(0, 1);
+
+    while (!eof) {
+        fd_set         rf;
+        struct timeval tv;
+
+        FD_ZERO(&rf);
+        FD_SET(fd[0], &rf);
+        tv.tv_sec  = 0;
+        tv.tv_usec = 500000;
+        if (select(fd[0] + 1, &rf, NULL, NULL, &tv) > 0) {
+            int got = read(fd[0], acc + alen, sizeof acc - 1 - (size_t) alen);
+
+            if (got <= 0) {
+                eof = 1;
+            } else {
+                char *s = acc, *nl;
+
+                alen += got;
+                acc[alen] = '\0';
+                while ((nl = strchr(s, '\n')) != NULL) {
+                    *nl = '\0';
+                    measure_line(s, &rate, &voices, &fx, &run);
+                    s = nl + 1;
+                }
+                alen = (int) strlen(s);
+                memmove(acc, s, (size_t) alen + 1);
+                if (alen >= (int) sizeof acc - 1)
+                    alen = 0;
+            }
+        }
+        while (gtk_events_pending())
+            gtk_main_iteration();
+        if (g_meas_stop_asked) {
+            measure_kill(pid, &st);
+            close(fd[0]);
+            fd[0] = -1;
+            g_meas_have = 0;
+            measure_status(STR_MID_MEASURE_STOPPED);
+            break;
+        }
+    }
+    if (fd[0] >= 0) {
+        close(fd[0]);
+        if (pid > 0)
+            waitpid(pid, &st, 0);
+        if (!g_meas_have && WIFEXITED(st) && WEXITSTATUS(st) == 127)
+            measure_status(STR_MID_MEASURE_COULD_NOT_START);
+    }
+
+    g_meas_running = 0;
+    /* THE WINDOW MAY HAVE GONE while we pumped - Close is allowed. */
+    if (g_meas_dlg == NULL)
+        return;
+    gtk_widget_set_sensitive(g_meas_stop, FALSE);
+    gtk_widget_set_sensitive(g_meas_start, TRUE);
+    gtk_widget_set_sensitive(g_meas_use, g_meas_have ? TRUE : FALSE);
+}
+
+static void
+on_measure_stop(GtkWidget *w, gpointer data)
+{
+    (void) w;
+    (void) data;
+    g_meas_stop_asked = 1;
+}
+
+/* PUT THE RECOMMENDATION INTO THE PAGE - the four controls, marked
+ * changed, nothing saved: OK and Save are the user's as always. */
+static void
+on_measure_use(GtkWidget *w, gpointer data)
+{
+    (void) w;
+    (void) data;
+    if (!g_meas_have)
+        return;
+    if (g_rate != NULL) {
+        static const int rates[] = VLHE_SYNTH_RATES;
+        int k, sel = 0;
+
+        for (k = 0; k < VLHE_SYNTH_NRATES; k++)
+            if (g_meas_res.rate == rates[k])
+                sel = k;
+        gtk_option_menu_set_history(GTK_OPTION_MENU(g_rate), sel);
+    }
+    if (g_voices != NULL)
+        gtk_spin_button_set_value(GTK_SPIN_BUTTON(g_voices),
+                                  (gfloat) g_meas_res.voices);
+    if (g_reverb != NULL)
+        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g_reverb),
+                                     g_meas_res.reverb ? TRUE : FALSE);
+    if (g_chorus != NULL)
+        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g_chorus),
+                                     g_meas_res.chorus ? TRUE : FALSE);
+    mark_dirty();
+    report(STR_MID_MSG_MEASURED_APPLIED);
+    if (g_meas_dlg != NULL)
+        gtk_widget_destroy(g_meas_dlg);
+}
+
+static void
+on_measure_destroy(GtkWidget *w, gpointer data)
+{
+    (void) w;
+    (void) data;
+    g_meas_dlg = NULL;
+    g_meas_bar = NULL;
+    g_meas_status = NULL;
+    g_meas_start = NULL;
+    g_meas_stop = NULL;
+    g_meas_use = NULL;
+    g_meas_confirm = NULL;
+    g_meas_stop_asked = 1;      /* a run still going is stopped */
+}
+
+static void
+on_measure(GtkWidget *w, gpointer data)
+{
+    GtkWidget *lab, *btn;
+    char font[VLHE_PATH_MAX];
+    char msg[640];
+    int  have_font;
+
+    (void) w;
+    (void) data;
+    if (g_meas_dlg != NULL) {
+        gdk_window_raise(g_meas_dlg->window);
+        return;
+    }
+    have_font = vlhe_measure_font(font, sizeof font);
+
+    g_meas_dlg = gtk_dialog_new();
+    gtk_window_set_title(GTK_WINDOW(g_meas_dlg), STR_MID_TITLE_MEASURE);
+    gtk_container_border_width(GTK_CONTAINER(g_meas_dlg), 8);
+    gtk_signal_connect(GTK_OBJECT(g_meas_dlg), "destroy",
+                       GTK_SIGNAL_FUNC(on_measure_destroy), NULL);
+
+    sprintf(msg, FMT_MID_MEASURE_INTRO, have_font ? font : "-");
+    lab = gtk_label_new(msg);
+    gtk_label_set_justify(GTK_LABEL(lab), GTK_JUSTIFY_LEFT);
+    gtk_misc_set_alignment(GTK_MISC(lab), 0.0, 0.0);
+    gtk_label_set_line_wrap(GTK_LABEL(lab), TRUE);
+    gtk_widget_set_usize(lab, 420, -1);
+    gtk_box_pack_start(GTK_BOX(GTK_DIALOG(g_meas_dlg)->vbox), lab, FALSE, FALSE, 4);
+    gtk_widget_show(lab);
+
+    g_meas_confirm = vlhe_tipped(gtk_check_button_new_with_label(
+        STR_MID_CHECK_MEASURE_CONFIRM), STR_MID_CHECK_MEASURE_CONFIRM_TIP);
+    gtk_widget_set_sensitive(g_meas_confirm, have_font ? TRUE : FALSE);
+    gtk_box_pack_start(GTK_BOX(GTK_DIALOG(g_meas_dlg)->vbox), g_meas_confirm, FALSE, FALSE, 2);
+    gtk_widget_show(g_meas_confirm);
+
+    g_meas_bar = gtk_progress_bar_new();
+    gtk_box_pack_start(GTK_BOX(GTK_DIALOG(g_meas_dlg)->vbox), g_meas_bar, FALSE, FALSE, 4);
+
+    g_meas_status = gtk_label_new(have_font ? "" : STR_MID_MEASURE_NO_FONT);
+    gtk_label_set_justify(GTK_LABEL(g_meas_status), GTK_JUSTIFY_LEFT);
+    gtk_misc_set_alignment(GTK_MISC(g_meas_status), 0.0, 0.0);
+    gtk_label_set_line_wrap(GTK_LABEL(g_meas_status), TRUE);
+    gtk_widget_set_usize(g_meas_status, 420, -1);
+    gtk_box_pack_start(GTK_BOX(GTK_DIALOG(g_meas_dlg)->vbox), g_meas_status, FALSE, FALSE, 4);
+    gtk_widget_show(g_meas_status);
+
+    g_meas_start = vlhe_tipped(gtk_button_new_with_label(STR_MID_BTN_MEASURE_START),
+                               STR_MID_BTN_MEASURE_START_TIP);
+    gtk_signal_connect(GTK_OBJECT(g_meas_start), "clicked",
+                       GTK_SIGNAL_FUNC(on_measure_start), NULL);
+    gtk_widget_set_sensitive(g_meas_start, TRUE);
+    gtk_box_pack_start(GTK_BOX(GTK_DIALOG(g_meas_dlg)->action_area), g_meas_start, FALSE, FALSE, 0);
+    gtk_widget_show(g_meas_start);
+
+    g_meas_stop = vlhe_tipped(gtk_button_new_with_label(STR_MID_BTN_MEASURE_STOP),
+                              STR_MID_BTN_MEASURE_STOP_TIP);
+    gtk_signal_connect(GTK_OBJECT(g_meas_stop), "clicked",
+                       GTK_SIGNAL_FUNC(on_measure_stop), NULL);
+    gtk_widget_set_sensitive(g_meas_stop, FALSE);
+    gtk_box_pack_start(GTK_BOX(GTK_DIALOG(g_meas_dlg)->action_area), g_meas_stop, FALSE, FALSE, 0);
+    gtk_widget_show(g_meas_stop);
+
+    g_meas_use = vlhe_tipped(gtk_button_new_with_label(STR_MID_BTN_MEASURE_USE),
+                             STR_MID_BTN_MEASURE_USE_TIP);
+    gtk_signal_connect(GTK_OBJECT(g_meas_use), "clicked",
+                       GTK_SIGNAL_FUNC(on_measure_use), NULL);
+    gtk_widget_set_sensitive(g_meas_use, FALSE);
+    gtk_box_pack_start(GTK_BOX(GTK_DIALOG(g_meas_dlg)->action_area), g_meas_use, FALSE, FALSE, 0);
+    gtk_widget_show(g_meas_use);
+
+    btn = vlhe_tipped(gtk_button_new_with_label(STR_MID_BTN_MEASURE_CLOSE),
+                      STR_MID_BTN_MEASURE_CLOSE_TIP);
+    gtk_signal_connect_object(GTK_OBJECT(btn), "clicked",
+                              GTK_SIGNAL_FUNC(gtk_widget_destroy),
+                              GTK_OBJECT(g_meas_dlg));
+    gtk_box_pack_start(GTK_BOX(GTK_DIALOG(g_meas_dlg)->action_area), btn, FALSE, FALSE, 0);
+    gtk_widget_show(btn);
+
+    gtk_widget_show(g_meas_dlg);
+}
 
 static GtkWidget *build_options(void)
 {
@@ -1456,6 +1889,23 @@ static GtkWidget *build_options(void)
     vlhe_layout_wrap(note);
     gtk_box_pack_start(GTK_BOX(vbox), note, FALSE, FALSE, 0);
     gtk_widget_show(note);
+
+    /* MEASURE THIS MACHINE - design/54 G25. One button, its own row,
+     * left-aligned under the rate note; the dialog it opens explains
+     * itself. A row rather than a note, so the page grows by one
+     * button's height. */
+    {
+        GtkWidget *mrow = gtk_hbox_new(FALSE, 0);
+        GtkWidget *mbtn = vlhe_tipped(gtk_button_new_with_label(
+            STR_MID_BTN_MEASURE), STR_MID_BTN_MEASURE_TIP);
+
+        gtk_signal_connect(GTK_OBJECT(mbtn), "clicked",
+                           GTK_SIGNAL_FUNC(on_measure), NULL);
+        gtk_box_pack_start(GTK_BOX(mrow), mbtn, FALSE, FALSE, 0);
+        gtk_widget_show(mbtn);
+        gtk_box_pack_start(GTK_BOX(vbox), mrow, FALSE, FALSE, 0);
+        gtk_widget_show(mrow);
+    }
 
     /* REVERB AND CHORUS, ONE ROW - two switches since 2026-10-05 (the
      * user: "build the reverb chorus split"), side by side so the page

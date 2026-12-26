@@ -72,6 +72,7 @@
 #include "sf2gen.h"
 #include "render.h"
 #include "autovoice.h"
+#include "vmidid_args.h"  /* the re-exec's argv - the live settings kept */
 
 /*
  * THE DAEMON'S VOICE CAP - 512 since 2026-10-02 (the user: "cap at 512
@@ -711,6 +712,122 @@ apply_pending_rate(render_state *r, int *want_rate, int *rate,
  * scope because the control channel changes it as well as the loop. */
 static autovoice g_av;
 
+/*
+ * A FONT SWITCH WHILE RUNNING - design/58 piece 2a, 2026-10-09. The
+ * fonts are loaded once at start and every voice points into their
+ * sample pool, so the synth does not swap them in place: it RE-EXECUTES
+ * ITSELF with the -s arguments replaced, once nothing is sounding -
+ * the pid, the pid file, the FIFOs and the trace ring all stay; the
+ * node is reopened by the new process as at any restart. `set font0
+ * PATH' and `set font1 PATH|-' name the new fonts (checked here: an
+ * absolute path this process can open and sf2_load() accepts - as the
+ * vlhe account, so a path only root may read is refused by the
+ * kernel), `set fonts apply' asks for the switch, `get fonts' says
+ * what is loaded. The caller is `vlhe login' as the user logging in,
+ * and the Status page's Apply settings (design/58 2d) later.
+ */
+static char  **g_argv;
+static int     g_argc;
+static char    g_cur_font0[VMIDID_CTL_LINE];
+static char    g_cur_font1[VMIDID_CTL_LINE];
+static char    g_new_font0[VMIDID_CTL_LINE];
+static char    g_new_font1[VMIDID_CTL_LINE];
+static int     g_new_fonts;          /* bit 0: font0 named, bit 1: font1 */
+static int     g_fonts_apply;        /* a switch was asked for          */
+
+static int font_arg(const char *arg, char *name, size_t max, int *bank);
+
+/* CAN THIS PROCESS OPEN AND READ `arg' AS A SOUNDFONT? `arg' may carry
+ * @BANK. The whole font is not loaded - sf2_load() reads the headers. */
+static const char *
+font_check(const char *arg)
+{
+    char     name[VMIDID_CTL_LINE];
+    int      bank;
+    FILE    *fp;
+    sf2_file sf;
+
+    if (arg[0] != '/')
+        return "not an absolute path";
+    if (font_arg(arg, name, sizeof name, &bank) < 0)
+        return "FILE[@BANK], BANK 0..127";
+    fp = fopen(name, "rb");
+    if (fp == NULL)
+        return strerror(errno);
+    if (sf2_load(&sf, fp) < 0) {
+        fclose(fp);
+        return "not a SoundFont this can read";
+    }
+    sf2_free(&sf);
+    fclose(fp);
+    return NULL;
+}
+
+/*
+ * THE SWITCH: this binary again, with the new fonts AND THE SETTINGS IN
+ * FORCE NOW - 2026-10-17. It re-executed with the start-up arguments
+ * and only the -s pairs replaced, so voices, automatic voices, gain,
+ * curve, filter, effects, envelope and a rate set live since (Apply
+ * settings) went back to their start-up values when the fonts arrived;
+ * vmidid_switch_argv() (vmidid_args.h) builds the list from the live
+ * state instead. A rate still waiting for silence is the one carried.
+ * The descriptors the new process must not inherit are closed first -
+ * the node, the channel, the FIFOs (closed, not removed: the new
+ * process reopens them, EEXIST being fine). Returns only if the list
+ * could not be built or exec failed, with the switch cancelled and the
+ * synth as it was.
+ */
+static void
+switch_fonts_now(int midi_fd, int dsp_fd, int ctl_fd, const render_state *r,
+                 int want_rate)
+{
+    static char *nargv[96];
+    static char  nbuf[VMIDID_ARGS_BUF];
+    struct vmidid_live lv;
+    int n;
+    const char *f0 = (g_new_fonts & 1) ? g_new_font0 : g_cur_font0;
+    const char *f1 = (g_new_fonts & 2) ? g_new_font1 : g_cur_font1;
+
+    memset(&lv, 0, sizeof lv);
+    lv.voices    = g_av.ceiling;
+    lv.auto_on   = g_av.on;
+    autovoice_get(&g_av, lv.av);
+    lv.master    = r->master;
+    lv.law       = sf2_mod_law_name(r->modflags);
+    lv.velfilter = sf2_mod_vf_name(r->modflags);
+    lv.effects   = render_fx_name((r->fx_reverb ? RENDER_FX_REVERB : 0)
+                                  | (r->fx_chorus ? RENDER_FX_CHORUS : 0));
+    lv.bypass    = r->filter_bypass;
+    lv.menv_fast = r->menv_mode == RENDER_MENV_FAST;
+    lv.rate      = pending_rate ? pending_rate : want_rate;
+    lv.font0     = f0;
+    lv.font1     = f1;
+    n = vmidid_switch_argv(g_argv, g_argc, &lv, nargv,
+                           (int) (sizeof nargv / sizeof nargv[0]),
+                           nbuf, (int) sizeof nbuf);
+    if (n < 0) {
+        fprintf(stderr, "vmidid: cannot build the restart's arguments -"
+                        " fonts unchanged\n");
+        g_fonts_apply = 0;
+        g_new_fonts = 0;
+        return;
+    }
+
+    fprintf(stderr, "vmidid: switching fonts - restarting with %s%s%s\n",
+            f0, (f1[0] != '\0' && strcmp(f1, "-") != 0) ? " + " : "",
+            (f1[0] != '\0' && strcmp(f1, "-") != 0) ? f1 : "");
+    if (midi_fd >= 0) close(midi_fd);
+    if (dsp_fd >= 0)  close(dsp_fd);
+    if (ctl_fd >= 0)  close(ctl_fd);
+    execv("/proc/self/exe", nargv);
+    fprintf(stderr, "vmidid: cannot restart: %s - fonts unchanged\n",
+            strerror(errno));
+    g_fonts_apply = 0;
+    g_new_fonts = 0;
+    /* The descriptors are gone; the loop reopens the node and the
+     * channel as after any loss. */
+}
+
 static void
 ctl_command(const char *line, render_state *r, int ctl_fd,
             int *voices_out)
@@ -751,6 +868,55 @@ ctl_command(const char *line, render_state *r, int ctl_fd,
      * from a FIFO anyone with the group can write, and a width is
      * the difference between a parse and an overflow.
      */
+    /* THE FONT VERBS take a path - which may hold spaces - so they are
+     * read whole, before the three-word parse below. */
+    if (strncmp(line, "set font0 ", 10) == 0 || strncmp(line, "set font1 ", 10) == 0) {
+        int   which = line[8] - '0';
+        char  path[VMIDID_CTL_LINE];
+        const char *why = NULL;
+        size_t len;
+
+        strncpy(path, line + 10, sizeof path - 1);
+        path[sizeof path - 1] = '\0';
+        len = strlen(path);
+        while (len > 0 && (path[len - 1] == '\n' || path[len - 1] == '\r'
+                           || path[len - 1] == ' '))
+            path[--len] = '\0';
+        if (which == 1 && strcmp(path, "-") == 0)
+            ;                           /* no song font */
+        else if (len == 0)
+            why = "no path";
+        else
+            why = font_check(path);
+        if (why != NULL) {
+            sprintf(reply, "err font%d %.200s", which, why);
+        } else {
+            strcpy(which == 0 ? g_new_font0 : g_new_font1, path);
+            g_new_fonts |= 1 << which;
+            sprintf(reply, "ok font%d %.250s", which, path);
+        }
+        vmidid_ctl_reply(ctl_fd, reply);
+        return;
+    }
+    if (strncmp(line, "set fonts apply", 15) == 0) {
+        if (!g_new_fonts) {
+            sprintf(reply, "err fonts nothing set - set font0 first");
+        } else {
+            g_fonts_apply = 1;
+            sprintf(reply, "ok fonts restarting at the next pause");
+            fprintf(stderr, "vmidid: a font switch is asked for - at the"
+                            " next pause\n");
+        }
+        vmidid_ctl_reply(ctl_fd, reply);
+        return;
+    }
+    if (strncmp(line, "get fonts", 9) == 0) {
+        sprintf(reply, "ok fonts %.150s%s%.150s", g_cur_font0,
+                g_cur_font1[0] != '\0' ? " " : "", g_cur_font1);
+        vmidid_ctl_reply(ctl_fd, reply);
+        return;
+    }
+
     n = sscanf(line, "%31s %31s %ld", verb, name, &val);
 
     if (n >= 1 && strcmp(verb, "ping") == 0) {
@@ -1441,7 +1607,7 @@ usage(const char *me)
         "           when healthy. A SIGUSR nudge ends it\n"
         "  -a SPEC  its settings, name=value[,...]: drain (50%%),\n"
         "           emergency (10%%) and healthy (75%%) buffer fills,\n"
-        "           settle (100 ms), floor (8), tails (1 = shed release\n"
+        "           settle (100 ms), floor (16), tails (1 = shed release\n"
         "           tails first); emergency < drain < healthy\n"
         "  -r RATE  sample rate (default %d)\n"
         "  -F MODE  velocity-filter default: awe (default), 2.01, 2.04,\n"
@@ -1699,6 +1865,8 @@ main(int argc, char **argv)
         return 1;
     }
 
+    g_argv = argv;
+    g_argc = argc;
     for (i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-s") == 0 && i + 1 < argc) {
             /* The first -s is the base font at bank 0; each later one
@@ -1845,6 +2013,13 @@ main(int argc, char **argv)
                     argv[a]);
         fprintf(stderr, "\n");
     }
+
+    /* WHAT IS LOADED, for `get fonts' and for a switch that names only
+     * one of the two. */
+    if (sfname != NULL)
+        strncpy(g_cur_font0, sfname, sizeof g_cur_font0 - 1);
+    if (nx > 0)
+        strncpy(g_cur_font1, xname[0], sizeof g_cur_font1 - 1);
 
     if (sfname == NULL) {
         usage(argv[0]);
@@ -2418,6 +2593,10 @@ main(int argc, char **argv)
                     while (vmidid_ctl_read(ctl_fd, req, sizeof req) == 1)
                         ctl_command(req, &r, ctl_fd, &max_voices);
                 }
+                /* A FONT SWITCH, with no channel open and nothing
+                 * sounding: now. */
+                if (g_fonts_apply && render_active(&r) == 0)
+                    switch_fonts_now(midi_fd, dsp_fd, ctl_fd, &r, want_rate);
                 continue;
             }
         }
@@ -2447,6 +2626,12 @@ main(int argc, char **argv)
             while (vmidid_ctl_read(ctl_fd, req, sizeof req) == 1)
                 ctl_command(req, &r, ctl_fd, &max_voices);
         }
+        /* A FONT SWITCH ASKED FOR: at the first moment nothing sounds -
+         * the channel is let go with the process; the new one reopens
+         * it on the next note, as after a release. The effects' tail is
+         * cut, which a font change may. */
+        if (g_fonts_apply && render_active(&r) == 0)
+            switch_fonts_now(midi_fd, dsp_fd, ctl_fd, &r, want_rate);
 
         /*
          * --- 1b. a voice-ceiling nudge, if a signal asked ----------
@@ -2569,7 +2754,13 @@ main(int argc, char **argv)
                 if (shed > 0)
                     shed = render_shed_tails(&r, shed);
                 if (got > 0) {
+                    int ended = 0;
+
                     render_set_max_voices(&r, got);
+                    /* A CUT ENDS THE EXCESS (design/21 16b): a lower
+                     * limit alone ends nothing already sounding. */
+                    if (got < before)
+                        ended = render_shed_to(&r, got);
                     /* A RISE IS A RESTORE STEP (design/21 16a): to the
                      * level that held, then towards the ceiling. "up
                      * from" says which, since it no longer lands at
@@ -2584,7 +2775,8 @@ main(int argc, char **argv)
                     else
                         fprintf(stderr, "vmidid: voices -> %d (automatic:"
                                 " buffer %ld%% and falling, %d tails"
-                                " shed)\n", got, g_av.avg / 10, shed);
+                                " shed, %d more ended)\n", got,
+                                g_av.avg / 10, shed, ended);
                 }
             }
         }
@@ -2824,17 +3016,44 @@ main(int argc, char **argv)
             int  active = render_active(&r);
             long want   = (long) rate / block_frames;
             long got    = (long) (blocks_out - prev_blocks);
+            char bufs[8];
+
+            /*
+             * THE FILL, MEASURED EITHER WAY - 2026-10-15. This printed
+             * g_av.avg, the automatic voices' average, which is only
+             * updated while they are on and starts at 1000: with -A
+             * off every line read "buf 100%" whatever the channel held,
+             * beside STARVED on the Tyan (tests/logs/2026-10-15-tyan-
+             * test-ta56ed5c8/RUN.txt). With them on it is still their
+             * average, the number they act on; with them off it is one
+             * GETOSPACE reading now; with no channel, or a device that
+             * cannot answer, it is "-".
+             */
+            strcpy(bufs, "-");
+            if (g_av.on)
+                sprintf(bufs, "%ld%%", g_av.avg / 10);
+            else if (dsp_fd >= 0) {
+                audio_buf_info bi;
+
+                if (ioctl(dsp_fd, SNDCTL_DSP_GETOSPACE, &bi) == 0
+                    && bi.fragstotal > 0 && bi.fragsize > 0) {
+                    long total = (long) bi.fragstotal * bi.fragsize;
+
+                    sprintf(bufs, "%ld%%",
+                            (total - bi.bytes) * 100L / total);
+                }
+            }
 
             fprintf(stderr,
                 "vmidid: %lu blk (%ld/%ld blk/s%s)  %lu B (+%lu)"
                 "  %lu msg (+%lu)  %d voices  %lu stolen  %lu shed"
-                "  %lu clip  buf %ld%%\n",
+                "  %lu clip  buf %s\n",
                 blocks_out, got, want,
                 (got * 10 < want * 9) ? " STARVED" : "",
                 bytes_in, bytes_in - prev_bytes,
                 parser.messages, parser.messages - prev_msgs,
                 active, r.notes_stolen, r.tails_shed, r.clipped,
-                g_av.avg / 10);
+                bufs);
 
             prev_blocks = blocks_out;
             prev_bytes  = bytes_in;
@@ -2905,9 +3124,10 @@ main(int argc, char **argv)
         if (g_av.cuts > 0 || r.tails_shed > 0)
             fprintf(stderr,
                 "vmidid: automatic voices: %ld cuts, %ld restores in %ld"
-                " steps, lowest %d, ended at %d, %lu release tails shed\n",
+                " steps, lowest %d, ended at %d, %lu release tails shed,"
+                " %lu pedal-held notes ended\n",
                 g_av.cuts, g_av.restores, g_av.steps, g_av.lowest,
-                r.max_voices, r.tails_shed);
+                r.max_voices, r.tails_shed, r.pedal_shed);
         fprintf(stderr,
             "vmidid: %lu channel releases, %lu times notes were dropped"
             " for want of a channel, ended on %s\n",

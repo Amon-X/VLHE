@@ -14,9 +14,13 @@
 
 #include "autovoice.h"
 
-/* Each setting's range, in struct order. */
-static const int lo_lim[AUTOVOICE_NSET] = {  5,  0,  10,   20,  1, 0 };
-static const int hi_lim[AUTOVOICE_NSET] = { 95, 90, 100, 5000, 64, 1 };
+/* Each setting's range, in struct order. The floor's top is the
+ * build's voice cap (VMIDID_MAX_VOICES, 512) since 2026-10-15 - it was
+ * 64, below the 96 and 128 Measure now recommends. A floor above the
+ * voice limit in force is harmless: a cut is only ever DOWNWARD
+ * (`target < a->cur' below), so the tuning simply never cuts. */
+static const int lo_lim[AUTOVOICE_NSET] = {  5,  0,  10,   20,   1, 0 };
+static const int hi_lim[AUTOVOICE_NSET] = { 95, 90, 100, 5000, 512, 1 };
 static const char *const names[AUTOVOICE_NSET] = {
     "drain", "emergency", "healthy", "settle", "floor", "tails"
 };
@@ -95,6 +99,10 @@ autovoice_restart(autovoice *a, int on, int ceiling)
     /* START AS IF FULL - a fresh channel has no history of draining,
      * and starting at 0 would read as an emergency on the first block. */
     a->avg       = 1000;
+    a->bin_us    = 0;
+    a->bin_max   = 1000;
+    a->prev_max  = 1000;
+    a->spell     = 0;
     a->win_ref   = 1000;
     a->win_us    = 0;
     a->trend     = 0;
@@ -160,6 +168,21 @@ autovoice_manual(autovoice *a)
  *     settle windows before the full ceiling comes back, and after a
  *     restore no routine cut follows for four windows either - an
  *     emergency still acts.
+ *
+ * AND THE NUMBER SMOOTHED IS THE PEAK, NOT EACH READING - 2026-10-15,
+ * the Tyan (tests/logs/2026-10-15-tyan-test-ta56ed5c8/RUN.txt). Its
+ * card makes vsound refill its pipeline in 4 KB passes, and at 44100
+ * 4 KB is this synth's WHOLE RING: most passes emptied it, the synth
+ * refilled it block by block, and the readings averaged 30-49% while
+ * it kept 172/172 blocks a second - below `drain', so it cut 96 voices
+ * to 64 and never restored. The average had fixed the noise above and
+ * kept the bias: it was dragged down by how deep the bites go, which
+ * depends on the card and the rate, not on the synth. A bite only ever
+ * LOWERS the fill, so the highest reading over the last 50 ms (two
+ * AUTOVOICE_PEAK_US bins) is what the synth itself managed, and that is
+ * what is smoothed now - every window, trend, hold and threshold below
+ * unchanged. The emergency still needs THIS block nearly empty, with
+ * the smoothed peak low too.
  */
 int
 autovoice_block(autovoice *a, long fill, long block_us, int active,
@@ -179,7 +202,21 @@ autovoice_block(autovoice *a, long fill, long block_us, int active,
     if (held > active)
         held = active;
 
-    a->avg += (fill - a->avg) / 8;
+    /* THE PEAK OVER ~50 ms, then smoothed - see above. */
+    {
+        long peak;
+
+        if (fill > a->bin_max)
+            a->bin_max = fill;
+        peak = a->bin_max > a->prev_max ? a->bin_max : a->prev_max;
+        a->bin_us += block_us;
+        if (a->bin_us >= AUTOVOICE_PEAK_US) {
+            a->prev_max = a->bin_max;
+            a->bin_max  = 0;
+            a->bin_us   = 0;
+        }
+        a->avg += (peak - a->avg) / 8;
+    }
 
     /* THE TREND, PER WINDOW - see above. */
     a->win_us += block_us;
@@ -192,6 +229,8 @@ autovoice_block(autovoice *a, long fill, long block_us, int active,
     falling = a->trend < 0
               || (a->trend == 0 && a->avg < drain / 2);  /* sitting low */
     rising  = a->trend > 0;
+    if (a->avg >= drain)
+        a->spell = 0;               /* the draining spell is over */
     /* AN EMERGENCY IS AN EMPTY BLOCK WITH THE AVERAGE LOW TOO. */
     emergency = fill < a->emergency * 10L && a->avg < drain;
 
@@ -251,7 +290,7 @@ autovoice_block(autovoice *a, long fill, long block_us, int active,
     /* --- DRAINING: shed tails, lower the ceiling (:4087-4158) ----- */
     if ((a->avg < drain && falling) || emergency) {
         int tails = active - held;
-        int shed = 0, left, ok, target;
+        int shed = 0, target;
 
         if (a->settle_us > 0)
             return 0;
@@ -272,23 +311,41 @@ autovoice_block(autovoice *a, long fill, long block_us, int active,
                     shed = 0;
             }
         }
-        left = active - shed;
+        /*
+         * THE STEP - 2026-10-16, replacing "down to what is left, or to
+         * the learned ok". That aimed at the voices sounding less the
+         * tails, which with nothing to shed is one voice; and since a
+         * lower limit ends nothing already sounding, under a held pedal
+         * "what is left" never fell and the cuts stopped at 423 with the
+         * buffer empty (the Tyan, 11025, tests/logs/2026-10-16-tyan-
+         * test-t5f70d9b2). Now a share of what is SOUNDING: 95% for the
+         * first cut of a spell, 90% for each further one, 85% in an
+         * emergency, at least AUTOVOICE_STEP_MIN voices. With a high
+         * limit and few sounding (512 against 140) the first cut lands
+         * at what is sounding at once. vmidid then ends the excess
+         * (render_shed_to), so a cut is real. The learned ok no longer
+         * sets the target; max_good still sets the restore.
+         */
+        {
+            int base = active > 0 ? active : a->cur;
+            int pct  = emergency ? AUTOVOICE_STEP_EMERG
+                     : a->spell > 0 ? AUTOVOICE_STEP_AGAIN
+                     : AUTOVOICE_STEP_FIRST;
 
-        ok = (int) (a->ok_total / (a->ok_counts > 0 ? a->ok_counts : 1));
-        target = a->cur;
-        if (a->cur > left && left > ok)
-            target = left;              /* down to what is left */
-        else if (a->cur > ok)
-            target = ok;                /* down to the learned ok */
+            target = (int) ((long) base * pct / 100L);
+            if (target > a->cur - AUTOVOICE_STEP_MIN)
+                target = a->cur - AUTOVOICE_STEP_MIN;
+        }
         /* AND NOT BELOW THE LEARNED ok IN AN EMERGENCY EITHER - design/54
          * D71, 2026-10-08. This used to force `target = left' when the
          * ring was empty, so on the Soyo a 512-voice ceiling fell to the
          * 8 notes HELD and stayed there until a restore, stealing the
          * next phrase. TiMidity's drastic path (:4146-4157) lowers the
          * ceiling to what is left only if that is ABOVE ok_nv, and to
-         * ok_nv otherwise - the kill is drastic, the ceiling is not. The
-         * two branches above already say exactly that. The tails are
-         * still all shed, which is the relief. */
+         * ok_nv otherwise - the kill is drastic, the ceiling is not.
+         * SINCE 2026-10-16 the bound is the step instead: an emergency
+         * takes the limit to 85% of what is sounding, never to the held
+         * notes in one go. The tails are still all shed. */
 
         /* CONSERVATIVE (:3347): never below the notes being held, so a
          * held note is not stolen by the very next one. Then the floor. */
@@ -300,6 +357,7 @@ autovoice_block(autovoice *a, long fill, long block_us, int active,
         if (target < a->cur) {
             a->cur = target;
             a->cuts++;
+            a->spell++;
             if (target < a->lowest)
                 a->lowest = target;
             /* A CUT LOWERS max_good WHEN IT WAS SET TOO HIGH (16a item

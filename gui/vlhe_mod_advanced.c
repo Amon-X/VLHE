@@ -114,7 +114,7 @@ static GtkWidget   *g_release;      /* [Midi Settings] ChannelRelease, ms */
 static GtkWidget   *g_av[AV_SPINS];
 static GtkWidget   *g_tails;
 static const int    g_av_lo[AV_SPINS]   = {  5,  0,  10,   20,  1 };
-static const int    g_av_hi[AV_SPINS]   = { 95, 90, 100, 5000, 64 };
+static const int    g_av_hi[AV_SPINS]   = { 95, 90, 100, 5000, 512 };
 static const int    g_av_step[AV_SPINS] = {  1,  1,   1,   10,  1 };
 
 /* "needs root" - one per tab, since a widget sits in one place only;

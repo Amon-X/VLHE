@@ -4956,10 +4956,17 @@ stop_daemon(const char *name, FILE *out)
              * daemon was a zombie and we collected it. Its ABSENCE on
              * a successful stop means the pid went away by another
              * route and the zombie theory does not explain that run.
+             *
+             * WORDED FOR A USER SINCE 2026-12-25. It read "reaped %d
+             * after %d ms (was a zombie)", which is how every daemon
+             * this program started stops, and read like a fault in the
+             * Unload window (the user, 86Box test 7e: "7e pass but I
+             * get this unloading"). "stopped" against "gone" below
+             * still tells the two routes apart in a capture.
              */
             if (out != NULL)
-                fprintf(out, "#   reaped %d after %d ms"
-                             " (was a zombie)\n", pid, i * 100);
+                fprintf(out, "#   %d stopped after %d ms\n",
+                        pid, i * 100);
             return 0;
         }
 
@@ -6079,6 +6086,171 @@ vlhe_apply_console_sound_locked(const char *path)
 }
 
 #define CONSOLE_PERMS "/etc/security/console.perms"
+
+/*
+ * WHY A DAEMON WOULD NOT START, IN ITS OWN WORDS - design/36 row 215.
+ *
+ * THE USER, 2026-12-25, after an 86Box run where vsoundd refused an
+ * 8-bit card: the Load window said only "FAILED rc=1 - stopping", and
+ * the reason - "/dev/dsp0 plays 8-bit mono only - VLHE needs a card
+ * that plays 16-bit stereo" - was in DAEMON.LOG, which a user does not
+ * know exists. "There should be a message that the user gets instead
+ * of having to find that line in the log." And on the status line too,
+ * because an installed copy hides the Load window by default.
+ *
+ * THE LOG IS SHARED: every daemon writes to it, and one already
+ * running may write while this one starts. So the plan notes the log's
+ * size before the start and reads only what came after, and only the
+ * lines carrying THIS daemon's "<name>: " prefix. Its "built" and
+ * "argv:" lines say nothing about why it stopped. The LAST lines are
+ * kept: a daemon says why just before it exits, after any notes about
+ * what it was doing.
+ */
+int
+vlhe_apply_daemon_said(const char *text, const char *name,
+                       char (*said)[VLHE_SAID_MAX], int max)
+{
+    size_t nl;
+    int    n = 0;
+
+    if (text == NULL || name == NULL || said == NULL || max <= 0)
+        return 0;
+    nl = strlen(name);
+    if (nl == 0)
+        return 0;
+
+    while (*text != '\0') {
+        const char *end = strchr(text, '\n');
+        size_t len = (end != NULL) ? (size_t) (end - text) : strlen(text);
+
+        if (len > nl + 2 && strncmp(text, name, nl) == 0
+            && text[nl] == ':' && text[nl + 1] == ' ') {
+            const char *t = text + nl + 2;
+            size_t tl = len - nl - 2;
+
+            while (tl > 0 && (t[tl - 1] == '\r' || t[tl - 1] == ' '))
+                tl--;
+            if (tl > 0 && strncmp(t, "built ", 6) != 0
+                && strncmp(t, "argv: ", 6) != 0) {
+                if (n == max) {
+                    int k;
+
+                    for (k = 1; k < max; k++)
+                        strcpy(said[k - 1], said[k]);
+                    n--;
+                }
+                if (tl > VLHE_SAID_MAX - 1)
+                    tl = VLHE_SAID_MAX - 1;
+                memcpy(said[n], t, tl);
+                said[n][tl] = '\0';
+                n++;
+            }
+        }
+        if (end == NULL)
+            break;
+        text = end + 1;
+    }
+    return n;
+}
+
+int
+vlhe_apply_said_line(const char *line, char *name, int namemax,
+                     const char **text)
+{
+    const char *t, *sp;
+    size_t n;
+
+    if (line == NULL)
+        return 0;
+    t = line;
+    if (*t == '#')
+        t++;
+    while (*t == ' ')
+        t++;
+    sp = strchr(t, ' ');
+    if (sp == NULL || strncmp(sp, " said: ", 7) != 0)
+        return 0;
+    n = (size_t) (sp - t);
+    if (n == 0 || n >= 64)
+        return 0;
+    {
+        char b[64];
+
+        memcpy(b, t, n);
+        b[n] = '\0';
+        if (!vlhe_apply_is_our_daemon(b) || strchr(b, '/') != NULL)
+            return 0;
+        if (name != NULL && namemax > 0) {
+            strncpy(name, b, (size_t) namemax - 1);
+            name[namemax - 1] = '\0';
+        }
+    }
+    if (text != NULL)
+        *text = sp + 7;
+    return 1;
+}
+
+/* DAEMON.LOG's size now, so what a daemon writes next can be found;
+ * -1 when it cannot be told (no log yet is 0 - it will be made). */
+static long
+daemon_log_size(void)
+{
+    struct stat sb;
+
+    if (stat(vlhe_daemon_log_path(), &sb) != 0)
+        return errno == ENOENT ? 0 : -1;
+    return (long) sb.st_size;
+}
+
+/* THE LOG SINCE `from', at most its last 8 KB - a daemon that fails at
+ * start-up writes a few lines - and the daemon's lines from it into the
+ * progress. `cmdbuf' is the expanded command; its first word names the
+ * daemon. Quiet when there is nothing to say. */
+static void
+note_daemon_said(FILE *out, const char *cmdbuf, long from)
+{
+    char said[VLHE_SAID_LINES][VLHE_SAID_MAX];
+    char name[64], buf[8193];
+    const char *b;
+    size_t n;
+    long   size;
+    FILE  *f;
+    int    i, k;
+
+    if (out == NULL || cmdbuf == NULL || from < 0)
+        return;
+    n = strcspn(cmdbuf, " ");
+    for (b = cmdbuf + n; b > cmdbuf && b[-1] != '/'; b--)
+        ;
+    if ((size_t) (cmdbuf + n - b) >= sizeof name)
+        return;
+    memcpy(name, b, (size_t) (cmdbuf + n - b));
+    name[cmdbuf + n - b] = '\0';
+    if (!vlhe_apply_is_our_daemon(name))
+        return;
+
+    size = daemon_log_size();
+    if (size <= 0)
+        return;
+    if (size < from)            /* emptied meanwhile - read it all */
+        from = 0;
+    if (size - from > (long) sizeof buf - 1)
+        from = size - ((long) sizeof buf - 1);
+    f = fopen(vlhe_daemon_log_path(), "r");
+    if (f == NULL)
+        return;
+    if (fseek(f, from, SEEK_SET) != 0) {
+        fclose(f);
+        return;
+    }
+    n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+
+    k = vlhe_apply_daemon_said(buf, name, said, VLHE_SAID_LINES);
+    for (i = 0; i < k; i++)
+        fprintf(out, "#   %s said: %s\n", name, said[i]);
+}
 
 /*
  * SAID WHEN THE PUMP WOULD NOT START AND THAT RULE IS WHY IT COULD NOT
@@ -8564,6 +8736,7 @@ plan_run_raised(const struct vlhe_plan *p, FILE *out)
         const struct vlhe_step *st = &p->step[i];
         int rc;
         int pre_loaded = 0;     /* was this module resident already? */
+        long said_from = -1;    /* DAEMON.LOG's size before a daemon */
 
         /* THE RING-TRACE READER LETS GO BEFORE A MODULE IS REMOVED -
          * an open /proc/<module>-trace pins its module (design/54 8f).
@@ -9328,6 +9501,8 @@ plan_run_raised(const struct vlhe_plan *p, FILE *out)
                          && vlhe_status_module_loaded(mod);
         }
 
+        if (st->kind == VLHE_STEP_DAEMON)
+            said_from = daemon_log_size();
         rc = run_expanded(cmdbuf, st->kind == VLHE_STEP_DAEMON);
 
         /* A MODULE CAME OR WENT, OR TRIED TO - whatever the backend
@@ -9435,9 +9610,18 @@ plan_run_raised(const struct vlhe_plan *p, FILE *out)
                     vlhe_journal_failed(VLHE_CH_RMMODULE, what, why);
                     continue;
                 }
-                if (out != NULL)
-                    fprintf(out, "#   STILL LOADED - something is"
-                                 " using it (rc=%d)\n", rc);
+                if (out != NULL) {
+                    char who[200];
+
+                    /* WHO, WHEN IT CAN BE FOUND - design/32 gap 4,
+                     * design/54 G26 item 3 (2026-10-17). */
+                    if (vlhe_module_holders(what, who, (int) sizeof who) > 0)
+                        fprintf(out, "#   STILL LOADED - in use by %s"
+                                     " (rc=%d)\n", who, rc);
+                    else
+                        fprintf(out, "#   STILL LOADED - something is"
+                                     " using it (rc=%d)\n", rc);
+                }
                 vlhe_journal_failed(VLHE_CH_RMMODULE, what,
                                     "it would not unload");
                 held_comp = st->comp;   /* its nodes stay - see the loop head */
@@ -9485,8 +9669,10 @@ plan_run_raised(const struct vlhe_plan *p, FILE *out)
                 if (out != NULL)
                     fprintf(out, "#   FAILED rc=%d - stopping\n",
                             rc);
-                if (st->kind == VLHE_STEP_DAEMON)
+                if (st->kind == VLHE_STEP_DAEMON) {
+                    note_daemon_said(out, cmdbuf, said_from);
                     note_console_perms(out, st->cmd);
+                }
             }
 
             /*
@@ -10184,6 +10370,24 @@ capture_copy(const char *from, const char *to)
     close(out);
 }
 
+/*
+ * START THE RING READER - `vlhe trace', our own binary again (either one
+ * answers the subcommand), design/54 8f item 4 - writing `log', fresh
+ * or appended. Returns the pid, or -1 when fork failed.
+ */
+static pid_t
+capture_spawn_reader(const char *log, int append)
+{
+    pid_t kid = fork();
+
+    if (kid == 0) {
+        execl("/proc/self/exe", "vlhe", "trace", append ? "-a" : "-o", log,
+              (char *) 0);
+        _exit(127);
+    }
+    return kid;
+}
+
 int
 vlhe_capture_begin(FILE *out)
 {
@@ -10234,11 +10438,7 @@ vlhe_capture_begin(FILE *out)
      * just before the first rmmod of an unload.
      */
     sprintf(log, "%.300s/trace.log", dir);
-    ringkid = fork();
-    if (ringkid == 0) {
-        execl("/proc/self/exe", "vlhe", "trace", "-o", log, (char *) 0);
-        _exit(127);
-    }
+    ringkid = capture_spawn_reader(log, 0);
     if (ringkid < 0) {
         if (out != NULL)
             fprintf(out, "#   trace capture: could not start the reader\n");
@@ -10311,6 +10511,75 @@ vlhe_capture_ring_end(FILE *out)
                          " modules are removed\n");
     }
     return found;
+}
+
+/*
+ * RESUME THE CAPTURE AFTER A PER-DAEMON RESTART - 2026-10-08, the Red
+ * Hat 6 guest. A Restart is an unload plan for one component and then
+ * an apply plan for it; the unload stops the ring reader before its
+ * rmmod (above), and until today nothing started it again, so a
+ * Restart with tracing on ended the capture - of ALL three modules,
+ * since one reader holds all three files - at the moment the user was
+ * trying to catch ("restarted vmidid and that played a bit of audio":
+ * the trace ends five seconds before the audio). The reader is one
+ * process, so the restarted module's own file is reopened with the
+ * others.
+ *
+ * APPENDS TO THE RUN THE CAPTURE WAS IN (trace.dir still names it;
+ * trace.pid is empty once the reader has been stopped), so one run
+ * folder holds the whole session with the restart in the middle. The
+ * rings keep what was written while no reader was attached, so the
+ * gap is what the restarted module's rmmod freed and nothing else.
+ * Does nothing when tracing or the capture is off, when a reader of
+ * ours is still running, or when there is no run to append to -
+ * returns 0 then, 1 when a reader was started.
+ */
+int
+vlhe_capture_resume(FILE *out)
+{
+    char  base[256], pidf[320], dirf[320], dir[300], log[320];
+    long  olds[2];
+    FILE *fp;
+    struct stat sb;
+    pid_t ringkid;
+
+    if (!vlhe_tracing() || !vlhe_trace_capture())
+        return 0;
+    capture_base(base, sizeof base);
+    if (base[0] == '\0')
+        return 0;
+    sprintf(pidf, "%.250strace.pid", base);
+    if (capture_pids(pidf, olds) > 0
+        && (capture_pid_is_ours(olds[0]) || capture_pid_is_ours(olds[1])))
+        return 0;                       /* still running - nothing to do */
+    sprintf(dirf, "%.250strace.dir", base);
+    fp = fopen(dirf, "r");
+    if (fp == NULL)
+        return 0;                       /* no capture was in progress */
+    dir[0] = '\0';
+    if (fgets(dir, sizeof dir, fp) == NULL)
+        dir[0] = '\0';
+    fclose(fp);
+    dir[strcspn(dir, "\n")] = '\0';
+    if (dir[0] == '\0' || stat(dir, &sb) != 0 || !S_ISDIR(sb.st_mode))
+        return 0;
+
+    sprintf(log, "%.300s/trace.log", dir);
+    ringkid = capture_spawn_reader(log, 1);
+    if (ringkid < 0) {
+        if (out != NULL)
+            fprintf(out, "#   trace capture: could not restart the reader\n");
+        return 0;
+    }
+    fp = fopen(pidf, "w");
+    if (fp != NULL) {
+        fprintf(fp, "%ld\n", (long) ringkid);
+        fclose(fp);
+    }
+    if (out != NULL)
+        fprintf(out, "#   trace capture resumed after the restart, appending"
+                     " to %s (vlhe trace, pid %ld)\n", log, (long) ringkid);
+    return 1;
 }
 
 int
@@ -10391,3 +10660,169 @@ vlhe_capture_end(FILE *out)
     return early ? 2 : 1;
 }
 
+/* ------------------------------------------------------------------ */
+/* What holds a module - design/54 G26 item 3                          */
+/* ------------------------------------------------------------------ */
+
+#define HOLD_MAX 16
+
+struct hold_target {
+    int   node;                 /* a device: match st_rdev and type    */
+    int   blk;                  /* ...a block device                   */
+    dev_t rdev;
+    dev_t dev;                  /* otherwise: match st_dev and st_ino  */
+    ino_t ino;
+};
+
+/* Add the file at `path' as something that holds the module, if it is
+ * there. */
+static void
+hold_add_path(struct hold_target *t, int *n, const char *path)
+{
+    struct stat sb;
+
+    if (*n >= HOLD_MAX || stat(path, &sb) != 0)
+        return;
+    memset(&t[*n], 0, sizeof t[*n]);
+    if (S_ISCHR(sb.st_mode) || S_ISBLK(sb.st_mode)) {
+        t[*n].node = 1;
+        t[*n].blk  = S_ISBLK(sb.st_mode) ? 1 : 0;
+        t[*n].rdev = sb.st_rdev;
+    } else {
+        t[*n].dev = sb.st_dev;
+        t[*n].ino = sb.st_ino;
+    }
+    (*n)++;
+}
+
+/* Add a character device by number, whatever its node is called. */
+static void
+hold_add_chr(struct hold_target *t, int *n, int major, int minor)
+{
+    if (*n >= HOLD_MAX)
+        return;
+    memset(&t[*n], 0, sizeof t[*n]);
+    t[*n].node = 1;
+    t[*n].rdev = makedev(major, minor);
+    (*n)++;
+}
+
+static int
+hold_match(const struct hold_target *t, int n, const struct stat *sb)
+{
+    int k;
+
+    for (k = 0; k < n; k++) {
+        if (t[k].node) {
+            if ((t[k].blk ? S_ISBLK(sb->st_mode) : S_ISCHR(sb->st_mode))
+                && sb->st_rdev == t[k].rdev)
+                return 1;
+        } else if (sb->st_dev == t[k].dev && sb->st_ino == t[k].ino) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* The process's name, from /proc/PID/stat's "(comm)". */
+static void
+hold_comm(const char *pid, char *out, int max)
+{
+    char path[64], buf[128], *a, *b;
+    FILE *fp;
+
+    out[0] = '\0';
+    sprintf(path, "/proc/%.20s/stat", pid);
+    fp = fopen(path, "r");
+    if (fp == NULL)
+        return;
+    if (fgets(buf, sizeof buf, fp) != NULL
+        && (a = strchr(buf, '(')) != NULL && (b = strrchr(buf, ')')) != NULL
+        && b > a) {
+        *b = '\0';
+        strncpy(out, a + 1, (size_t) max - 1);
+        out[max - 1] = '\0';
+    }
+    fclose(fp);
+}
+
+int
+vlhe_module_holders(const char *module, char *out, int max)
+{
+    struct hold_target t[HOLD_MAX];
+    char   path[96], fdpath[160];
+    DIR   *proc, *fds;
+    struct dirent *pe, *fe;
+    int    n = 0, found = 0, i;
+
+    if (out == NULL || max <= 0)
+        return 0;
+    out[0] = '\0';
+    if (module == NULL)
+        return 0;
+
+    if (strcmp(module, "vsound") == 0) {
+        int idx = vlhe_vsound_dsp();
+
+        if (idx >= 0)
+            hold_add_chr(t, &n, 14, idx * 16 + 3);  /* its /dev/dspN */
+    } else if (strcmp(module, "vmidi") == 0) {
+        hold_add_path(t, &n, "/dev/vmidi");
+        hold_add_chr(t, &n, 14, 1);                 /* /dev/sequencer */
+        hold_add_chr(t, &n, 14, 8);                 /* /dev/music     */
+    } else if (strcmp(module, "vdisc") == 0) {
+        for (i = 0; i < 8; i++) {
+            sprintf(path, "/dev/vdisc%d", i);
+            hold_add_path(t, &n, path);
+        }
+        hold_add_path(t, &n, "/dev/vdiscctl");
+    } else {
+        return 0;
+    }
+    sprintf(path, "/proc/%.20s-trace", module);
+    hold_add_path(t, &n, path);
+    if (n == 0)
+        return 0;
+
+    proc = opendir("/proc");
+    if (proc == NULL)
+        return 0;
+    while ((pe = readdir(proc)) != NULL) {
+        int hit = 0;
+
+        /* EVERY PROCESS, THIS ONE INCLUDED: the control centre itself
+         * can hold vdisc (the CD+G viewer opens /dev/vdiscN), and
+         * leaving it out would hide the answer when it matters. */
+        if (pe->d_name[0] < '1' || pe->d_name[0] > '9'
+            || strspn(pe->d_name, "0123456789") != strlen(pe->d_name))
+            continue;
+        sprintf(path, "/proc/%.20s/fd", pe->d_name);
+        fds = opendir(path);
+        if (fds == NULL)
+            continue;           /* gone, or not ours to read */
+        while (!hit && (fe = readdir(fds)) != NULL) {
+            struct stat sb;
+
+            if (fe->d_name[0] == '.')
+                continue;
+            sprintf(fdpath, "%.90s/%.40s", path, fe->d_name);
+            if (stat(fdpath, &sb) == 0 && hold_match(t, n, &sb))
+                hit = 1;
+        }
+        closedir(fds);
+        if (hit) {
+            char name[40], item[80];
+
+            hold_comm(pe->d_name, name, (int) sizeof name);
+            sprintf(item, "%s%.32s (pid %.12s)", found ? ", " : "",
+                    name[0] != '\0' ? name : "?", pe->d_name);
+            if ((int) (strlen(out) + strlen(item)) < max - 4)
+                strcat(out, item);
+            else if ((int) strlen(out) < max - 4)
+                strcat(out, ", ...");
+            found++;
+        }
+    }
+    closedir(proc);
+    return found;
+}

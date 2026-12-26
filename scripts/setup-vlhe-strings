@@ -141,6 +141,10 @@ STR_DefaultFont1="Song font (bank 1)"
 STR_DefaultFont1_HELP="Only for AWE32-era music that brings its own instruments - the
 MIDI file switches to bank 1 when it wants them. Most machines leave
 it unset. It needs the General MIDI font set first."
+STR_LoadFile="Load settings from a file"
+STR_LoadFile_HELP="Reads the machine settings from a file into this session - an ordinary user's draft, or a saved configuration. Nothing is written until s."
+STR_MeasureMachine="Measure this machine"
+STR_MeasureMachine_HELP="Times the synth here - seconds - and recommends Rate, Voices, Reverb and Chorus."
 STR_Voices="Maximum voices"
 STR_Voices_HELP=""
 STR_Voices_64="everything keeps up (TiMidity's default too)"

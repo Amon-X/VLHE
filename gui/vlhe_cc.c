@@ -2987,6 +2987,13 @@ static const char *review_label(const char *sec, const char *key)
          * which is what lets this table ignore `sec'. */
         { "Enabled",         STR_SHELL_REVIEW_TRACING },
         { "Capture",         STR_SHELL_REVIEW_TRACECAPTURE },
+        /* Importable since 2026-12-25 (86Box test 7f). ModEnv is in
+         * [Render Settings] too, but that is the user's half, counted
+         * rather than reviewed, so the one label is right. */
+        { "AutoVoices",      STR_SHELL_REVIEW_AUTOVOICES },
+        { "ModEnv",          STR_SHELL_REVIEW_MODENV },
+        { "DrivesAutoLoad",  STR_SHELL_REVIEW_DRIVESAUTOLOAD },
+        { "MixRate",         STR_SHELL_REVIEW_MIXRATE },
         { NULL, NULL }
     };
     int i;
@@ -2996,6 +3003,112 @@ static const char *review_label(const char *sec, const char *key)
         if (strcmp(key, t[i].key) == 0)
             return t[i].label;
     return key;
+}
+
+/*
+ * THE VALUE AS ITS PAGE NAMES IT - design/36 row 214, 2026-12-25. The
+ * Tyan's test of row 199: setup-vlhe listed Debug tracing as
+ * "Everything - very large logs -> Events - what a test needs", this
+ * review as "2 -> 1". The backend hands over the file's raw values (a
+ * host test greps them, and the file is what Accept takes); the names
+ * here are the pages' own strings, so the review reads as the pages
+ * do. A value with no name - a count, a path, anything out of range or
+ * "(unset)" - is shown as it is, never guessed at. `buf' holds a
+ * composed name and must be 96 bytes.
+ */
+static const char *review_value(const char *sec, const char *key,
+                                const char *val, char *buf)
+{
+    /* CHECKBOXES ON THEIR PAGE - one meaning per key, whatever the
+     * section: LoadAtBoot is in three and is on/off in each. */
+    static const char *const onoff[] = {
+        "LoadAtBoot", "ReleaseOnIdle", "MidiChannel", "SaveMixerLevels",
+        "SaveProgramLevels", "Reverb", "Chorus", "AutoVoices",
+        "AutoVoiceTails", "Packet", "LinkCdrom", "Capture",
+        "FinishLeftover", "DrivesAutoLoad", NULL
+    };
+    char *end;
+    long  v;
+    int   num, i;
+
+    v = strtol(val, &end, 10);
+    num = (val[0] != '\0' && *end == '\0');
+
+    for (i = 0; onoff[i] != NULL; i++)
+        if (strcmp(key, onoff[i]) == 0) {
+            if (num && v == 0)
+                return STR_SHELL_REVIEW_VAL_OFF;
+            if (num && v == 1)
+                return STR_SHELL_REVIEW_VAL_ON;
+            return val;
+        }
+
+    if (strcmp(sec, "Tracing") == 0 && strcmp(key, "Enabled") == 0 && num) {
+        if (v == 0) return STR_ADV_MENU_TRACING_OFF;
+        if (v == 1) return STR_ADV_MENU_TRACING_EVENTS;
+        if (v == 2) return STR_ADV_MENU_TRACING_EVERYTHING;
+        return val;
+    }
+    if (strcmp(key, "Limiter") == 0 && num) {
+        if (v == 0) return STR_SND_MENU_LIMITER_OFF;
+        if (v == 1) return STR_SND_MENU_LIMITER_ATTACK_RELEASE;
+        if (v == 2) return STR_SND_MENU_LIMITER_SOFT_KNEE;
+        return val;
+    }
+    if (strcmp(key, "Attenuation") == 0 && num && v >= 1 && v <= 100) {
+        if (v == 100)
+            return STR_SND_MENU_ATTEN_NONE;
+        sprintf(buf, STR_SND_MENU_ATTEN_PCT, (int) v);
+        return buf;
+    }
+    if (strcmp(key, "Law") == 0 && num) {
+        if (v == VLHE_LAW_SPEC)   return STR_MID_MENU_SOUNDFONT_STANDARD_SPEC;
+        if (v == VLHE_LAW_LINEAR) return STR_MID_MENU_GENTLER_SOUND_BLASTER_ERA;
+        return val;
+    }
+    if (strcmp(key, "Filter") == 0 && num) {
+        if (v == VLHE_VF_AWE)  return STR_MID_MENU_AWE32_AWE;
+        if (v == VLHE_VF_201)  return STR_MID_MENU_SOUNDFONT_2_01;
+        if (v == VLHE_VF_204)  return STR_MID_MENU_SOUNDFONT_2_04;
+        if (v == VLHE_VF_NONE) return STR_MID_MENU_NONE_FLUIDSYNTH;
+        return val;
+    }
+    if (strcmp(key, "ModEnv") == 0 && num) {
+        if (v == VLHE_MODENV_FAST)      return STR_MID_MENU_MODENV_FAST;
+        if (v == VLHE_MODENV_REFERENCE) return STR_MID_MENU_MODENV_SPEC;
+        return val;
+    }
+    if (strcmp(key, "MixRate") == 0 && num) {
+        /* setup-vlhe's words for 0; a rate is a rate */
+        if (v == 0)
+            return STR_SHELL_REVIEW_VAL_ASK_CARD;
+        sprintf(buf, FMT_SHELL_REVIEW_VAL_HZ, (int) v);
+        return buf;
+    }
+    if (strcmp(key, "BaselineDrift") == 0) {
+        if (strcmp(val, "ask") == 0)  return STR_ADV_RADIO_DRIFT_ASK;
+        if (strcmp(val, "warn") == 0) return STR_ADV_RADIO_DRIFT_WARN;
+        if (strcmp(val, "refuse") == 0 || strcmp(val, "abort") == 0)
+            return STR_ADV_RADIO_DRIFT_REFUSE;
+        return val;
+    }
+    if (strcmp(key, "Major") == 0 && num) {
+        /* BOTH LISTS - the local range and the period drivers' - by
+         * number, so the name is the CD page's own. */
+        struct vlhe_major mj[VLHE_MAX_MAJORS];
+        int which, n, k;
+
+        for (which = VLHE_MAJ_LOCAL; which <= VLHE_MAJ_MIMIC; which++) {
+            n = vlhe_majors(which, mj, VLHE_MAX_MAJORS);
+            for (k = 0; k < n; k++)
+                if (mj[k].num == v && mj[k].what[0] != '\0') {
+                    sprintf(buf, "%d (%.80s)", (int) v, mj[k].what);
+                    return buf;
+                }
+        }
+        return val;
+    }
+    return val;
 }
 
 /*
@@ -3047,6 +3160,7 @@ static int review_config(const char *path)
     } else {
         for (k = 0; k < r.nchange && k < VLHE_DRAFT_MAX; k++) {
             char line[200];
+            char was[96], now[96];  /* review_value()'s composed names */
             char *f[4];
             char *q;
             int   n = 0;
@@ -3068,9 +3182,13 @@ static int review_config(const char *path)
             }
             /* 38 WIDE: the longest label, "Point /dev/cdrom at the
              * virtual drive", is 37, and 30 cut "Finish leftover
-             * changes at boot" to "...at boo" on the Soyo (row 189). */
-            sprintf(body + strlen(body), "    %-38.38s  %s  ->  %s\n",
-                    review_label(f[0], f[1]), f[2], f[3]);
+             * changes at boot" to "...at boo" on the Soyo (row 189).
+             * THE VALUES BY NAME (row 214), each held to 64 so a line
+             * stays inside the 200 a change is budgeted in `body'. */
+            sprintf(body + strlen(body), "    %-38.38s  %.64s  ->  %.64s\n",
+                    review_label(f[0], f[1]),
+                    review_value(f[0], f[1], f[2], was),
+                    review_value(f[0], f[1], f[3], now));
         }
         if (r.nchange > VLHE_DRAFT_MAX)
             sprintf(body + strlen(body), FMT_SHELL_MORE_NOT_SHOWN,
@@ -3175,6 +3293,21 @@ static void open_conf_sel(int load)
     }
     gtk_file_selection_set_filename(GTK_FILE_SELECTION(g_conf_sel), deflt);
     vlhe_filter_attach(g_conf_sel, conf_types, 0);
+    /* A DRAFT LIVES IN ~/.vlhe/, WHICH GTK 1.2 WILL NOT LIST - see
+     * vlhe_filter.h. */
+    vlhe_filesel_show_dotdir(g_conf_sel, ".vlhe");
+    /* AND SAY WHERE A USER'S DRAFT IS, as setup-vlhe's prompt does -
+     * the folder is in someone else's home, which root must open. */
+    if (load) {
+        GtkWidget *hint = gtk_label_new(STR_SHELL_TEXT_LOAD_DRAFT_HINT);
+
+        gtk_label_set_justify(GTK_LABEL(hint), GTK_JUSTIFY_LEFT);
+        gtk_label_set_line_wrap(GTK_LABEL(hint), TRUE);
+        gtk_misc_set_alignment(GTK_MISC(hint), 0.0, 0.5);
+        gtk_box_pack_start(GTK_BOX(GTK_FILE_SELECTION(g_conf_sel)->main_vbox),
+                           hint, FALSE, FALSE, 4);
+        gtk_widget_show(hint);
+    }
 
     gtk_signal_connect(GTK_OBJECT(GTK_FILE_SELECTION(g_conf_sel)->ok_button),
                        "clicked", GTK_SIGNAL_FUNC(on_conf_sel_ok), NULL);

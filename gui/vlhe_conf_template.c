@@ -285,21 +285,26 @@ const struct vlhe_tpl_entry vlhe_conf_template[] = {
   "; per cent of the buffer, and must keep Emergency < Drain < Healthy,\n"
   "; or the whole set is refused and the defaults used.\n"
   ";\n"
-  "; Drain: start reducing while the buffer averages below this and is\n"
-  "; not rising. 5-95.\n"
+  "; Drain: start reducing while the buffer stays below this and is not\n"
+  "; rising - the fullest it reached over the last 50 ms, smoothed, so a\n"
+  "; large bite taken by the mixer is not read as falling behind. The\n"
+  "; first cut goes to 95% of the notes sounding, each further one while\n"
+  "; it still drains to 90%; the notes above the new limit end over a\n"
+  "; 10 ms fade - fading notes first, then notes held only by the pedal,\n"
+  "; never a key held down or a drum. 5-95.\n"
   ";   -> vmidid -a drain=",
   0 },
 
 { VLHE_TPL_SYSTEM, "Midi Settings", "AutoVoiceEmergency", "10",
   "; Emergency: a buffer below this sheds every release tail at once and\n"
-  "; lowers the limit to what is left, or to what the machine has shown\n"
-  "; it carries, whichever is more. 0-90.\n"
+  "; lowers the limit to 85% of the notes sounding in one step. 0-90.\n"
   ";   -> vmidid -a emergency=",
   0 },
 
 { VLHE_TPL_SYSTEM, "Midi Settings", "AutoVoiceHealthy", "75",
-  "; Healthy: at or above this, and not falling, the full voice limit\n"
-  "; comes back at once. 10-100.\n"
+  "; Healthy: at or above this, and not falling, the limit climbs back -\n"
+  "; first to the level that last held, then a step at a time while the\n"
+  "; music needs more. 10-100.\n"
   ";   -> vmidid -a healthy=",
   0 },
 
@@ -310,8 +315,9 @@ const struct vlhe_tpl_entry vlhe_conf_template[] = {
   0 },
 
 { VLHE_TPL_SYSTEM, "Midi Settings", "AutoVoiceFloor", "16",
-  "; Floor: never fewer voices than this. 1-64; 16 is what a Pentium\n"
+  "; Floor: never fewer voices than this. 1-512; 16 is what a Pentium\n"
   "; MMX 233 or a Pentium Pro 133 holds at 22050 Hz with effects on.\n"
+  "; At or above Maximum voices, the tuning never lowers anything.\n"
   ";   -> vmidid -a floor=",
   0 },
 
@@ -328,8 +334,9 @@ const struct vlhe_tpl_entry vlhe_conf_template[] = {
   "; their own: at BOOT, and for a user with no Font0 of their own.\n"
   "; Bank 0, the General MIDI font. Set by root choosing a font in the\n"
   "; control centre's Midi page (root's choice is the machine's); an\n"
-  "; ordinary user's fonts stay theirs. Without it MIDI cannot start\n"
-  "; at boot.\n"
+  "; ordinary user's fonts stay theirs. Root has none of its own: a\n"
+  "; Font0 in root's own file is ignored. Without this MIDI cannot\n"
+  "; start at boot.\n"
   ";   -> vmidid -s FILE@0",
   0 },
 

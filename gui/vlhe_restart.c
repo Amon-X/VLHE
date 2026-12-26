@@ -33,6 +33,7 @@
 
 #include "vlhe_backend.h"
 #include "vlhe_apply.h"
+#include "vlhe_status.h"    /* vlhe_status_module_loaded - Reload's in-use */
 
 /*
  * WHICH SCOPE STARTS THIS DAEMON, and -1 for a name we do not run.
@@ -81,11 +82,19 @@ vlhe_restart_wants_page(const char *name, const char *page)
     return 0;
 }
 
-int
-vlhe_restart(const char *name)
+/*
+ * RELOAD ONE COMPONENT - ITS DAEMON AND ITS MODULE (design/54 G26,
+ * section 9c item 2, 2026-10-17). This was vlhe_restart()'s body until
+ * that date, unchanged below: the scoped unload - daemon, rmmod, nodes
+ * - then the forced scoped load. It is the recovery for a module in a
+ * bad state, under its own name; Restart (below) is the daemon alone,
+ * as design/09 asked. The comments that follow are the original's, and
+ * "this button" in them is now Reload.
+ */
+static int
+reload_scope(int scope, const char *module, int *in_use)
 {
     struct vlhe_plan p;
-    int scope = daemon_scope(name);
     int rc;
 
     /*
@@ -181,6 +190,16 @@ vlhe_restart(const char *name)
     (void) vlhe_plan_run(&p, NULL);
 
     /*
+     * A REFUSED rmmod - SOMETHING HAS THE MODULE OPEN (the Tyan,
+     * 2026-10-17: a player on /dev/vmidi). The unload half has stopped
+     * the daemon all the same, so the load half still runs - the
+     * module is resident and skipped, the daemon comes back - and the
+     * caller says the module was in use rather than "reloaded".
+     */
+    if (in_use != NULL)
+        *in_use = module != NULL && vlhe_status_module_loaded(module) == 1;
+
+    /*
      * FORCED, like the Load buttons: pressing a button that names a
      * daemon IS the request to start it, so a clear Include-in-load
      * box must not refuse it. It does not write the setting.
@@ -192,16 +211,104 @@ vlhe_restart(const char *name)
         return -1;
 
     rc = vlhe_plan_run(&p, NULL);
+
+    /* THE CAPTURE COMES BACK - the unload half stopped the ring reader
+     * before its rmmod, and a Restart with tracing on used to end the
+     * whole capture here (2026-10-08). Appends to the run it was in. */
+    if (rc == 0)
+        (void) vlhe_capture_resume(NULL);
     return rc == 0 ? 0 : -1;
+}
+
+/*
+ * RESTART ONE DAEMON - THE DAEMON ONLY (design/54 G26, section 9c item
+ * 1, 2026-10-17). design/09:599, the user's point of 2026-09-01: "So
+ * there has to be a way to restart it without `rmmod`"; design/32:1219,
+ * "MODULES ARE NOT RESTARTED FROM HERE". Until this date Restart ran
+ * the component's whole scoped unload, rmmod included - so it failed
+ * on a module a player held (the Tyan, 2026-10-17), stopped the trace
+ * reader and wrote the run twice, cut every program's sound on vsound,
+ * and once broke /dev/dsp (design/36 row 100). That body is now
+ * reload_scope(), behind Reload.
+ *
+ * THE SAME PLANS, REDUCED TO THEIR DAEMON STEPS: the scoped unload's
+ * "(stop vmidid)" and the forced load's start line, which still comes
+ * from vlhe_apply.c reading the config - so which binary, which flags
+ * and which order are the Load buttons' own. No rmmod, so the runner
+ * never stops the ring reader (it does that before the first rmmod)
+ * and the capture runs on untouched. The module, its nodes and every
+ * program's channel stay as they are.
+ */
+static int
+keep_daemon_steps(struct vlhe_plan *p)
+{
+    int i, w = 0;
+
+    for (i = 0; i < p->n; i++)
+        if (p->step[i].kind == VLHE_STEP_DAEMON) {
+            if (w != i)
+                p->step[w] = p->step[i];
+            w++;
+        }
+    p->n = w;
+    return w;
+}
+
+int
+vlhe_restart(const char *name)
+{
+    struct vlhe_plan p;
+    int scope = daemon_scope(name);
+
+    if (scope < 0)
+        return -1;
+
+    /* DOWN - a daemon already stopped is the wanted state, so this
+     * half's result is not checked (see reload_scope()'s note). */
+    if (vlhe_plan_build_scoped(&p, 1, scope) > 0 && keep_daemon_steps(&p) > 0)
+        (void) vlhe_plan_run(&p, NULL);
+
+    /* AND UP, FORCED as the Load buttons are: pressing a button that
+     * names a daemon is the request to start it. */
+    if (vlhe_plan_build_forced(&p, 0, scope, 1) <= 0 || keep_daemon_steps(&p) <= 0)
+        return -1;
+    return vlhe_plan_run(&p, NULL) == 0 ? 0 : -1;
+}
+
+/* WHICH SCOPE A MODULE BELONGS TO - for Reload, which names modules. */
+static int
+module_scope(const char *module)
+{
+    if (module == NULL)
+        return -1;
+    if (strcmp(module, "vsound") == 0)
+        return VLHE_ENABLE_SOUND;
+    if (strcmp(module, "vmidi") == 0)
+        return VLHE_ENABLE_MIDI;
+    if (strcmp(module, "vdisc") == 0)
+        return VLHE_ENABLE_CD;
+    return -1;
+}
+
+int
+vlhe_reload(const char *module)
+{
+    int scope = module_scope(module);
+    int in_use = 0;
+
+    if (scope < 0)
+        return -1;
+    if (reload_scope(scope, module, &in_use) != 0)
+        return -1;
+    return in_use ? 1 : 0;
 }
 
 int
 vlhe_restart_synth(void)
 {
     /*
-     * THE SAME THING BY A SHORTER NAME - 2026-09-27. This was a stub
-     * for the same reason vlhe_restart() was, and it is discharged
-     * the same way rather than separately: design/09 asks for it
+     * THE SAME THING BY A SHORTER NAME - 2026-09-27; the daemon alone
+     * since 2026-10-17, as vlhe_restart() is. design/09 asks for it
      * specifically, because a wedged vmidi keeps the MIDI slot and
      * unloading the module takes the whole audio path with it.
      */

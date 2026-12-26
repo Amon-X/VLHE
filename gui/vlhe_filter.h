@@ -81,4 +81,19 @@ void vlhe_filter_attach(GtkWidget *filesel,
  */
 void vlhe_filesel_fit(GtkWidget *filesel);
 
+/*
+ * LIST ONE DOT FOLDER - 2026-10-17. GTK 1.2's picker matches names with
+ * fnmatch(FNM_PERIOD) (gtkfilesel.c:94), so `*' never matches a leading
+ * dot and a folder like `.vlhe' is never listed - root, looking for a
+ * user's draft in ~NAME/.vlhe/, could not reach it by clicking (the
+ * user, on the Tyan). This puts `name/' back in the folder list
+ * whenever the folder shown has one, and only that one: .kde, .gnome
+ * and the rest stay hidden. A double-click opens it through GTK's own
+ * handler. Checked four times a second against the "Selection:" label
+ * GTK rewrites only when it fills the lists, because the lists are
+ * refilled from places that give no signal (Tab, the history menu, a
+ * filter change). `name' starts with a dot, 60 characters at most.
+ */
+void vlhe_filesel_show_dotdir(GtkWidget *filesel, const char *name);
+
 #endif /* VLHE_FILTER_H */

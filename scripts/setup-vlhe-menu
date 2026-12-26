@@ -48,6 +48,7 @@ item main CdLoadAtBoot
 item main cd submenu
 item main debug submenu
 item main advanced submenu
+item main LoadFile action
 
 menu sound
 item sound CardDevice
@@ -72,6 +73,7 @@ item midi Rate
 item midi Reverb
 item midi Chorus
 item midi ModEnv
+item midi MeasureMachine action
 
 menu cd
 item cd Drives

@@ -33,7 +33,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>     /* geteuid, execv */
+#include <unistd.h>     /* execv, access, getuid, isatty, read */
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <sys/time.h>   /* select - `vlhe trace' */
@@ -47,6 +47,8 @@
 #include "vlhe_journal.h"    /* vlhe_journal_path, for problem messages */
 #include "vlhe_cli.h"
 #include "vlhe_self.h"
+#include "vlhe_measure.h"  /* vlhe measure - design/54 G25 */
+#include "vlhe_tracepos.h"  /* vlhe trace: its position saved across a Reload */
 
 /* ------------------------------------------------------------------ */
 /* volume                                                             */
@@ -544,17 +546,13 @@ cmd_setup(int argc, char **argv)
         return 2;
     }
 
-    if (geteuid() != 0) {
-        fprintf(stderr,
-            "vlhe setup: this needs root - it writes /etc/vlhe.conf.\n"
-            "\n"
-            "  Run it as root:   su -c %s\n"
-            "\n"
-            "  Your own settings do not need root, and the control\n"
-            "  centre writes those to ~/.vlhe/vlhe.conf as you.\n",
-            path);
-        return 1;
-    }
+    /* ANYONE MAY RUN IT SINCE 2026-10-09 - the user: "vlhe setup to work
+     * for non root users". It refused one here, and its message sent
+     * the user to the control centre (the command line pointing at the
+     * GUI, which this project's messages do not do). setup-vlhe itself
+     * now saves an ordinary user's work as a draft for root to load
+     * (design/51 1a) and says so at the top of its menu, so there is
+     * nothing left to refuse. */
 
     /* CONST CAST, AND IT IS SAFE: execv does not modify argv, the
      * prototype simply predates const. */
@@ -850,6 +848,12 @@ cmd_stats(int argc, char **argv)
  * first rmmod of an unload, and a reader run by hand must be ended
  * before `vlhe apply -u'. A ring that its module has stopped reads as
  * end of file and the file is closed and looked for again.
+ *
+ * ITS POSITION IS SAVED WHEN IT STOPS (design/54 G26 item 4,
+ * 2026-10-17): each module's last line written goes to FILE.pos, and a
+ * reader started with -a FILE loads it and drops ring lines no newer -
+ * so the reader resumed after a Reload does not write the run again
+ * (vlhe_tracepos.h). The sources below are in its module order.
  */
 #define TRACE_SRCS   3
 #define TRACE_BUF    4096
@@ -865,10 +869,13 @@ trace_on_signal(int sig)
 }
 
 struct trace_line {
-    long        sec, usec;
-    int         ord;        /* arrival order, the tie-break */
-    const char *s;
-    int         len;
+    long          sec, usec;
+    unsigned long seq;
+    int           stamped;  /* "<seq> <sec>.<usec>" parsed            */
+    int           src;      /* which ring: vlhe_tracepos.h's order    */
+    int           ord;      /* arrival order, the tie-break           */
+    const char   *s;
+    int           len;
 };
 
 static int
@@ -886,7 +893,7 @@ trace_line_cmp(const void *a, const void *b)
 /* Split what one read returned (whole lines, the module promises) into
  * the batch, stamped. A line with no stamp sorts as time 0, first. */
 static int
-trace_collect(struct trace_line *lines, int n, char *buf, int len)
+trace_collect(struct trace_line *lines, int n, char *buf, int len, int src)
 {
     char *p = buf, *e;
 
@@ -900,14 +907,53 @@ trace_collect(struct trace_line *lines, int n, char *buf, int len)
         l->s   = p;
         l->len = (int) (e - p + 1);
         l->ord = n;
+        l->src = src;
         if (sscanf(p, "%lu %ld.%ld", &seq, &l->sec, &l->usec) != 3) {
             l->sec = 0;
             l->usec = 0;
+            l->seq = 0;
+            l->stamped = 0;
+        } else {
+            l->seq = seq;
+            l->stamped = 1;
         }
         n++;
         p = e + 1;
     }
     return n;
+}
+
+/* DROP WHAT IS ALREADY WRITTEN - lines n0..n-1 came from one ring, `m'
+ * its module's saved position. An unstamped line is kept: it cannot be
+ * placed, and dropping it would lose it. Returns the new count. */
+static int
+trace_drop_seen(struct trace_line *lines, int n0, int n,
+                const struct trace_mark *m)
+{
+    int k, w = n0;
+
+    for (k = n0; k < n; k++) {
+        if (lines[k].stamped
+            && trace_seen(m, lines[k].seq, lines[k].sec, lines[k].usec))
+            continue;
+        lines[w++] = lines[k];
+    }
+    return w;
+}
+
+/* WRITE A SORTED BATCH, raising each module's position as it goes. */
+static void
+trace_write_batch(FILE *out, struct trace_line *lines, int n,
+                  struct trace_mark *marks)
+{
+    int k;
+
+    for (k = 0; k < n; k++) {
+        fwrite(lines[k].s, 1, (size_t) lines[k].len, out);
+        if (lines[k].stamped && lines[k].src >= 0 && lines[k].src < TRACE_MODS)
+            trace_mark_raise(&marks[lines[k].src], lines[k].seq,
+                             lines[k].sec, lines[k].usec);
+    }
 }
 
 static int
@@ -922,17 +968,27 @@ cmd_trace(int argc, char **argv)
     FILE *out = stdout;
     const char *outpath = NULL;
     struct sigaction sa;
-    int   i, ever = 0;
+    struct trace_mark marks[TRACE_MODS];
+    int   i, ever = 0, append = 0;
 
-    if (argc == 2 && strcmp(argv[0], "-o") == 0)
+    if (argc == 2 && (strcmp(argv[0], "-o") == 0 || strcmp(argv[0], "-a") == 0)) {
         outpath = argv[1];
-    else if (argc != 0) {
-        fprintf(stderr, "usage: vlhe trace [-o FILE]   read the modules'"
+        append  = argv[0][1] == 'a';    /* -a: the capture resuming after
+                                         * a Restart appends to its run */
+    } else if (argc != 0) {
+        fprintf(stderr, "usage: vlhe trace [-o FILE|-a FILE]   read the modules'"
                         " trace rings until stopped\n");
         return 2;
     }
+    /* WHERE THE LAST READER GOT TO, when this one appends to its run:
+     * FILE.pos, saved as that reader stopped. A fresh file (-o), or no
+     * position saved, drops nothing. */
+    for (i = 0; i < TRACE_MODS; i++)
+        marks[i].set = 0;
+    if (outpath != NULL && append)
+        trace_pos_read(outpath, marks);
     if (outpath != NULL) {
-        out = fopen(outpath, "w");
+        out = fopen(outpath, append ? "a" : "w");
         if (out == NULL) {
             fprintf(stderr, "vlhe trace: cannot write %s: %s\n", outpath,
                     strerror(errno));
@@ -985,7 +1041,10 @@ cmd_trace(int argc, char **argv)
                 continue;
             got = (int) read(fd[i], bufs[i], sizeof bufs[i]);
             if (got > 0) {
-                n = trace_collect(lines, n, bufs[i], got);
+                int n0 = n;
+
+                n = trace_collect(lines, n, bufs[i], got, i);
+                n = trace_drop_seen(lines, n0, n, &marks[i]);
             } else if (got == 0 || (got < 0 && errno != EAGAIN
                                     && errno != EINTR)) {
                 close(fd[i]);       /* the ring stopped: look again */
@@ -994,8 +1053,7 @@ cmd_trace(int argc, char **argv)
         }
         if (n > 0) {
             qsort(lines, (size_t) n, sizeof lines[0], trace_line_cmp);
-            for (i = 0; i < n; i++)
-                fwrite(lines[i].s, 1, (size_t) lines[i].len, out);
+            trace_write_batch(out, lines, n, marks);
             fflush(out);
         }
     }
@@ -1009,11 +1067,11 @@ cmd_trace(int argc, char **argv)
         if (fd[i] < 0)
             continue;
         while ((got = (int) read(fd[i], bufs[i], sizeof bufs[i])) > 0) {
-            int n = trace_collect(lines, 0, bufs[i], got), k;
+            int n = trace_collect(lines, 0, bufs[i], got, i);
 
+            n = trace_drop_seen(lines, 0, n, &marks[i]);
             qsort(lines, (size_t) n, sizeof lines[0], trace_line_cmp);
-            for (k = 0; k < n; k++)
-                fwrite(lines[k].s, 1, (size_t) lines[k].len, out);
+            trace_write_batch(out, lines, n, marks);
         }
         close(fd[i]);
         fd[i] = -1;
@@ -1021,10 +1079,280 @@ cmd_trace(int argc, char **argv)
     fflush(out);
     if (out != stdout)
         fclose(out);
+    /* AND WHERE IT GOT TO, for the reader a Reload starts next. */
+    if (outpath != NULL)
+        (void) trace_pos_write(outpath, marks);
     if (!ever)
         fprintf(stderr, "vlhe trace: no trace file ever appeared - is a"
                         " module loaded with tracing on"
                         " ([Tracing] Enabled)?\n");
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* vlhe measure - design/54 G25                                        */
+/* ------------------------------------------------------------------ */
+
+/*
+ * RECOMMEND THE MIDI SETTINGS BY MEASURING THIS MACHINE. The rule is
+ * vlhe_measure.h's; this is the console around it. Plain output says
+ * each run as it starts and how it did; `-m' prints the lines
+ * vlhe_measure.h lists, which setup-vlhe and the control centre read
+ * from this program run as a child.
+ *
+ * IT WRITES NOTHING. The keys are setup-vlhe's and the control
+ * centre's to set; this says what they should be and where.
+ */
+struct measure_console {
+    int machine;
+    int cur_run;
+    int last_sec;
+    int bench;                  /* the current run is a bench run */
+};
+
+static int
+measure_progress(const char *kind, long a, long b, long c, long d, void *arg)
+{
+    struct measure_console *m = (struct measure_console *) arg;
+
+    if (strcmp(kind, "run") == 0) {
+        int bench = d < 2;              /* 2 and 3: the piece, not the bench */
+        int fx = (int) (d & 1);
+
+        m->cur_run  = (int) a;
+        m->last_sec = -1;
+        m->bench    = bench;
+        if (m->machine)
+            printf("run %ld rate=%ld voices=%ld fx=%s bench=%d\n", a, b, c,
+                   fx ? "on" : "off", bench);
+        else if (bench)
+            printf("  run %ld: %ld voices held, effects %s ...",
+                   a, c, fx ? "on" : "off");
+        else
+            printf("  run %ld: the test piece at %ld Hz, %ld voices, effects %s ...",
+                   a, b, c, fx ? "on" : "off");
+        fflush(stdout);
+    } else if (strcmp(kind, "second") == 0) {
+        if (a >= 0 && a != m->last_sec) {
+            m->last_sec = (int) a;
+            if (m->machine) {
+                printf("second %ld of %ld\n", a, b);
+                fflush(stdout);
+            }
+        }
+    } else if (strcmp(kind, "done") == 0) {
+        if (m->machine)
+            printf("done %ld fits=%ld p99=%ld worst=%ld meanus=%ld\n", a,
+                   m->bench ? 0L : b, c, d, m->bench ? b : 0L);
+        else if (m->bench)
+            printf(" %ld us per block (%ld%% of the 44100 Hz deadline)\n",
+                   b, b * 100L / 5804L);
+        else
+            printf(" %s (99th percentile %ld%% of the deadline, worst %ld%%)\n",
+                   b ? "keeps up" : "falls behind", c, d);
+        fflush(stdout);
+    }
+    return 0;
+}
+
+/*
+ * vlhe login - design/58 piece 2b, 2026-10-09. Run AS THE USER LOGGING
+ * IN, from /etc/X11/Xsession and /etc/profile (scripts/vlhe-login-hook
+ * places the line). It sends the user's own settings to the daemons
+ * already running: today the SoundFonts - if the synth plays other
+ * fonts than this user's Font0/Font1 (or the machine's defaults, for
+ * a user who chose none, and for root), it is told to switch, which
+ * it does at its next pause by restarting itself. Piece 2c adds the
+ * user's own auto-load discs here.
+ *
+ * IT NEVER FAILS A LOGIN. Every outcome - no synth, no fonts, the
+ * synth refusing, the daemon not answering - exits 0 and, unless -v,
+ * says nothing; the hook sends its output nowhere in any case. One
+ * line when a switch is actually sent, so ~/.xsession-errors shows it.
+ * Idempotent: a second run finds the synth already on these fonts.
+ */
+static void
+font_base(const char *in, char *out, int max)
+{
+    const char *at = strrchr(in, '@');  /* the daemon reports PATH@BANK */
+
+    if (at != NULL && at > in && at[1] >= '0' && at[1] <= '9'
+        && (int) (at - in) < max) {
+        memcpy(out, in, (size_t) (at - in));
+        out[at - in] = '\0';
+    } else {
+        strncpy(out, in, (size_t) max - 1);
+        out[max - 1] = '\0';
+    }
+}
+
+static int
+cmd_login(int argc, char **argv)
+{
+    struct vlhe_font f[2];
+    char r0[VLHE_PATH_MAX], r1[VLHE_PATH_MAX], r1b[VLHE_PATH_MAX];
+    char why[320];
+    const char *w0 = "", *w1 = "";
+    int  n, i, verbose = 0, from_machine = 0, st;
+
+    for (i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "-v") == 0)
+            verbose = 1;
+        else {
+            fprintf(stderr, "usage: vlhe login [-v]\n");
+            return 2;
+        }
+    }
+
+    n = vlhe_fonts_effective(f, 2, &from_machine);
+    for (i = 0; i < n; i++) {
+        if (f[i].bank == 0 && w0[0] == '\0')
+            w0 = f[i].path;
+        else if (f[i].bank == 1 && w1[0] == '\0')
+            w1 = f[i].path;
+    }
+    if (w0[0] == '\0') {
+        if (verbose)
+            printf("vlhe login: no General MIDI font is set - the synth keeps"
+                   " what it plays\n");
+        return 0;
+    }
+    /* NOT RUNNING AND NOT ALLOWED ARE DIFFERENT ANSWERS - design/36 row
+     * 196: a channel this user could not write was reported as "not
+     * running" while the synth ran. Said even without -v: it is a fault
+     * someone must fix, and the login hook sends this nowhere anyway. */
+    st = vlhe_synth_reachable();
+    if (st < 0) {
+        fprintf(stderr, "vlhe login: cannot reach the synth's control"
+                        " channel - you need to be in the vlhe group, and"
+                        " the channel must be group-writable\n");
+        return 0;
+    }
+    if (st == 0 || !vlhe_synth_running_fonts(r0, r1, sizeof r0)) {
+        if (verbose)
+            printf("vlhe login: the synth is not running - nothing to send\n");
+        return 0;
+    }
+    font_base(r1, r1b, sizeof r1b);
+    if (strcmp(r0, w0) == 0 && strcmp(r1b, w1) == 0) {
+        if (verbose)
+            printf("vlhe login: the synth already plays %s%s%s\n", w0,
+                   w1[0] ? " + " : "", w1);
+        return 0;
+    }
+    st = vlhe_synth_switch_fonts(f, n, why, sizeof why);
+    if (st == 0)
+        printf("vlhe login: the synth switches to %s%s%s%s at its next"
+               " pause\n", w0, w1[0] ? " + " : "", w1,
+               from_machine ? " (the machine's defaults)" : "");
+    else if (st < 0) {
+        if (verbose)
+            printf("vlhe login: the synth did not answer - fonts unchanged\n");
+    } else
+        fprintf(stderr, "vlhe login: the synth refused: %s\n", why);
+    /* Piece 2c (design/58): the user's own auto-load discs go here. */
+    return 0;
+}
+
+static int
+cmd_measure(int argc, char **argv)
+{
+    struct measure_console m;
+    struct vlhe_measure_result res;
+    const char *font = NULL;
+    char err[160], tool[VLHE_PATH_MAX];
+    int  i, confirm = 0;
+
+    memset(&m, 0, sizeof m);
+    for (i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "-m") == 0)
+            m.machine = 1;
+        else if (strcmp(argv[i], "-c") == 0)
+            confirm = 1;
+        else if (strcmp(argv[i], "-f") == 0 && i + 1 < argc)
+            font = argv[++i];
+        else {
+            fprintf(stderr, "usage: vlhe measure [-m] [-c] [-f FONT.sf2]\n"
+                            "  recommend the MIDI rate, voices and effects for"
+                            " this machine by measuring it;\n"
+                            "  -c then confirms with the test piece on the"
+                            " General MIDI font in use (or -f)\n");
+            return 2;
+        }
+    }
+
+    if (!m.machine) {
+        char fnt[VLHE_PATH_MAX];
+
+        if (!vlhe_measure_tool(tool, sizeof tool)) {
+            fprintf(stderr, "vlhe measure: the measuring program (synthcost)"
+                            " is not installed\n");
+            return 1;
+        }
+        fnt[0] = '\0';
+        if (confirm && font == NULL && !vlhe_measure_font(fnt, sizeof fnt))
+            printf("(no General MIDI SoundFont is set, so there will be no"
+                   " confirmation - set one, or name one with -f)\n");
+        printf("Measuring this machine: 128, 64, 32 and 16 voices held for two"
+               " seconds on VLHE's\nbenchmark font, through the synth,"
+               " nothing played. Seconds on most machines.\n");
+        if (confirm && (font != NULL || fnt[0] != '\0'))
+            printf("Then the 23-second test piece at the result, on\n"
+                   "  %s\n", font != NULL ? font : fnt);
+        printf("\n");
+        fflush(stdout);
+    }
+
+    if (vlhe_measure(font, confirm, measure_progress, &m, &res, err,
+                     sizeof err) != 0) {
+        if (m.machine)
+            printf("error %s\n", err);
+        else
+            fprintf(stderr, "vlhe measure: %s\n", err);
+        return 1;
+    }
+
+    if (m.machine) {
+        printf("recommend rate=%d voices=%d reverb=%d chorus=%d fits=%d"
+               " runs=%d confirm=%d pervoice=%ld.%ld fixed=%ld fixedoff=%ld"
+               " k=%d font=%s\n", res.rate, res.voices, res.reverb,
+               res.chorus, res.fits, res.nruns, res.confirm,
+               res.per_voice_us_x10 / 10, res.per_voice_us_x10 % 10,
+               res.fixed_on_us, res.fixed_off_us, res.k_x100, res.font);
+        return 0;
+    }
+
+    /* WHAT THE ANSWER MEANS, NOT WHAT IT COST - design/36 row 191, the
+     * user 2026-10-09: the per-voice figures "mean nothing to a user".
+     * Notes at once, the rate, the effects - the words setup-vlhe and
+     * the control centre use. The figures are in -m's recommend line. */
+    printf("\n");
+    if (res.fits)
+        printf("This machine can play up to %d notes at once at %d Hz%s\n%s",
+               res.voices, res.rate,
+               res.rate == 44100 ? " (CD quality)"
+               : res.rate == 22050 ? " (half of CD quality)" : "",
+               (res.reverb || res.chorus) ? "with reverb and chorus"
+                                          : "without reverb and chorus");
+    else
+        printf("This machine cannot keep up with MIDI even at the lightest"
+               " settings -\n%d notes at %d Hz without reverb and chorus - so"
+               " expect notes to drop\nin busy music. Those are still the best"
+               " it can do", res.voices, res.rate);
+    printf(".\n");
+    if (res.confirm == 1)
+        printf("Checked on the test piece with %s: it keeps up.\n", res.font);
+    else if (res.confirm == 2)
+        printf("On the test piece with %s it fell behind, so this is one step"
+               " lower.\n", res.font);
+    else if (res.confirm == -1)
+        printf("Not checked on the test piece: no General MIDI font is set.\n");
+    printf("\nRecommended [Midi Settings]:\n"
+           "  Rate   = %d\n  Voices = %d\n  Reverb = %d\n  Chorus = %d\n\n"
+           "To use them: setup-vlhe's Midi Settings menu has \"Measure this"
+           " machine\",\nwhich runs this and sets them; or edit"
+           " /etc/vlhe.conf and run `vlhe reload'.\n",
+           res.rate, res.voices, res.reverb, res.chorus);
     return 0;
 }
 
@@ -1054,19 +1382,30 @@ vlhe_cli_usage(FILE *fp)
         "                    needs attention\n"
         "  vlhe stats        each loaded module's counters (/proc/vsound,\n"
         "                    /proc/vmidi, /proc/vdisc)\n"
-        "  vlhe trace [-o FILE]\n"
+        "  vlhe trace [-o FILE|-a FILE]\n"
         "                    read the modules' trace rings\n"
         "                    (/proc/vsound-trace ...) in time order until\n"
         "                    stopped; end it before `vlhe apply -u'\n"
         "  vlhe repair       ask about each thing that needs attention\n"
+        "  vlhe measure [-c] [-f FONT.sf2]\n"
+        "                    time the synth on this machine (seconds) and\n"
+        "                    recommend the MIDI rate, voices and effects it\n"
+        "                    keeps up with; -c confirms on a 23-second test\n"
+        "                    piece with the font in use (-m: one line per\n"
+        "                    step, for a program to read)\n"
+        "  vlhe login [-v]   send your own settings to the running daemons -\n"
+        "                    your SoundFonts, if the synth plays others. Run\n"
+        "                    for you as you log in (make install-boot and\n"
+        "                    the package place it); -v says what it found\n"
         "\n"
         "Planned, not built:\n"
         "  vlhe attach N IMG put a disc image in drive N\n"
         "\n"
-        "Root only:\n"
-        "  vlhe setup        the install-time configurator - writes\n"
-        "                    /etc/vlhe.conf. Runs setup-vlhe from beside\n"
-        "                    this program, or /usr/sbin.\n");
+        "  vlhe setup        the menu that writes the machine's settings,\n"
+        "                    /etc/vlhe.conf (setup-vlhe, from beside this\n"
+        "                    program or /usr/sbin). Run by anyone but\n"
+        "                    root it saves a draft, ~/.vlhe/vlhe-draft.conf,\n"
+        "                    which root loads from its menu.\n");
 }
 
 /*
@@ -1175,14 +1514,20 @@ cmd_repair(int argc, char **argv)
 static int
 cmd_reload(int argc, char **argv)
 {
-    int rc;
+    int rc, fonts = 0;
 
     (void) argv;
     if (argc > 0) {
         fprintf(stderr, "usage: vlhe reload\n");
         return 2;
     }
-    rc = vlhe_apply_synth();
+    rc = vlhe_apply_synth(&fonts);
+    if (rc == VLHE_APPLY_DENIED) {
+        printf("vmidid's control channel is not writable by you - you need"
+               " to be in the vlhe group\n(log out and in again after being"
+               " added). A portable copy's synth runs as root.\n");
+        return 1;
+    }
     if (rc < 0) {
         printf("vmidid is not running - nothing to reload."
                " `vlhe apply' starts it.\n");
@@ -1194,8 +1539,10 @@ cmd_reload(int argc, char **argv)
         return 1;
     }
     printf("vmidid: the settings are in use now. The sample rate changes\n"
-           "at its next pause, once the last note has died away. A\n"
-           "different SoundFont needs `vlhe apply -u', then `vlhe apply'.\n");
+           "at its next pause, once the last note has died away.\n");
+    if (fonts)
+        printf("Your SoundFonts are sent too - the synth switches to them at\n"
+               "that pause, keeping these settings.\n");
     return 0;
 }
 
@@ -1249,6 +1596,10 @@ vlhe_cli_main(int argc, char **argv)
         return cmd_stats(argc - 2, argv + 2);
     if (strcmp(argv[1], "trace") == 0)
         return cmd_trace(argc - 2, argv + 2);
+    if (strcmp(argv[1], "measure") == 0)
+        return cmd_measure(argc - 2, argv + 2);
+    if (strcmp(argv[1], "login") == 0)
+        return cmd_login(argc - 2, argv + 2);
 
     fprintf(stderr, "vlhe: unknown subcommand '%s'\n", argv[1]);
     vlhe_cli_usage(stderr);

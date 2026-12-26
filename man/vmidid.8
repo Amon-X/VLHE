@@ -5,7 +5,7 @@
 .\"
 .\" Part of VLHE. See LICENSE for the full license text.
 .\" Classic man(7) macros only, for Corel Linux 1.2's groff.
-.TH VMIDID 8 "2026-10-05" "VLHE 1.1.0" "VLHE Manual"
+.TH VMIDID 8 "2026-10-05" "VLHE 1.2.0" "VLHE Manual"
 .SH NAME
 vmidid \- play VLHE's MIDI device through SoundFont 2 banks
 .SH SYNOPSIS
@@ -78,7 +78,10 @@ and the SoundFonts the user has chosen (or the machine's, when the
 user has chosen none), and runs until it is sent SIGTERM or SIGINT.
 It also stops if reading the MIDI device or writing the sound fails.
 Only one may run at a time. The control centre's Apply settings
-button can change most settings while it runs; a new sample rate
+button can change most settings while it runs, and the SoundFonts:
+a font switch makes the synth restart itself at its next pause,
+with the settings in force at that moment rather than its start-up
+ones. A new sample rate
 takes effect the next time the synth lets its channel go, after
 .B \-R
 milliseconds of silence, and never while

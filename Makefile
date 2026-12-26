@@ -154,7 +154,7 @@ portable: $(PORTABLE_PROGS) $(B)/vsoundd$(X) $(B)/vdiscd$(X) synth $(B)/setup-vl
 #             vlhe-help.txt, the docs, PORTABLE, README.PORTABLE
 #   modules/  vsound.o vdisc.o vmidi.o      (when modules were built)
 #   daemons/  vsoundd vdiscd vmidid
-#   tools/    smf2wav sysinfo-vlhe
+#   tools/    smf2wav sysinfo-vlhe synthcost measure.mid bench.sf2 bench-*.mid
 #
 # mkbundle.sh builds its tarball FROM THIS, adding only what is its own
 # (tools/ide-dma, the build stamp, the -t test tools), so the layout has
@@ -187,6 +187,10 @@ portable-dir: portable
 	$(INSTALL) -m 755 $(B)/vmidid $(PORTABLE_DIR)/daemons/vmidid
 	$(INSTALL) -m 755 $(B)/smf2wav $(PORTABLE_DIR)/tools/smf2wav
 	$(INSTALL) -m 755 $(PB)/sysinfo-vlhe$(X) $(PORTABLE_DIR)/tools/sysinfo-vlhe
+	$(INSTALL) -m 755 $(B)/synthcost $(PORTABLE_DIR)/tools/synthcost
+	$(INSTALL) -m 644 data/measure.mid $(PORTABLE_DIR)/tools/measure.mid
+	$(INSTALL) -m 644 data/bench.sf2 data/bench-128.mid data/bench-64.mid \
+	    data/bench-32.mid data/bench-16.mid $(PORTABLE_DIR)/tools
 	@if [ -f $(B)/vsound.o ] && [ -f $(B)/vdisc.o ] && [ -f $(B)/vmidi.o ]; then \
 	    $(INSTALL) -m 644 $(B)/vsound.o $(B)/vdisc.o $(B)/vmidi.o \
 	        $(PORTABLE_DIR)/modules && \
@@ -214,8 +218,9 @@ portable-dir: portable
 
 # The synth daemon and the offline renderer live in their own
 # directory with their own Makefile (which includes defs.mk too).
+# synthcost too since 2026-10-08: `vlhe measure' runs it (design/54 G25).
 synth:
-	@$(MAKE) --no-print-directory -C daemons/vmidid vmidid smf2wav
+	@$(MAKE) --no-print-directory -C daemons/vmidid vmidid smf2wav synthcost
 
 # The kernel modules. Need the configured kernel tree at KERNELDIR.
 modules: module-cross disc-cross
@@ -268,7 +273,7 @@ $(B)/vdiscd$(X): $(DISCD_SRCS) include/vdisc.h lib/image.h daemons/vdiscd/vdiscd
 CC_SRCS = gui/vlhe_cc.c gui/vlhe_mod_volume.c gui/vlhe_mod_cd.c gui/vlhe_mod_cdg.c \
           gui/vlhe_mod_midi.c gui/vlhe_mod_advanced.c \
           gui/vlhe_mod_status.c gui/vlhe_mod_sound.c gui/vlhe_mod_render.c gui/vlhe_filter.c gui/vlhe_buttons.c gui/vlhe_layout.c gui/vlhe_state.c gui/vlhe_tip.c gui/vlhe_match.c gui/vlhe_priv.c gui/vlhe_picker.c \
-          gui/vlhe_cli.c gui/vlhe_apply.c \
+          gui/vlhe_cli.c gui/vlhe_apply.c gui/vlhe_measure.c \
           gui/vlhe_journal.c gui/vlhe_help.c gui/vlhe_helptext.c
 
 # gui/vlhe_restart.c - the per-daemon Restart, in its own file so the FAKE
@@ -392,6 +397,7 @@ $(PB)/sysinfo-vlhe$(X): $(PROBE_SRCS) gui/vlhe_conf.h gui/vlhe_conf_template.h \
 # Corrected 2026-10-04 (design/54 D42); this said the GUI never applies
 # a plan, which stopped being true with the per-row Load buttons.
 VLHE_CLI_SRCS = cli/vlhe_cli_main.c gui/vlhe_cli.c gui/vlhe_apply.c gui/vlhe_journal.c \
+                gui/vlhe_measure.c \
                 $(VLHE_RESTART_SRC) \
                 $(BACKEND_SRCS)
 
@@ -550,8 +556,11 @@ INSTALLED_FILES = \
 	$(sbindir)/vlhe.gtk $(sbindir)/setup-vlhe $(sbindir)/setup-vlhe-menu \
 	$(sbindir)/setup-vlhe-strings \
 	$(bindir)/vlhe $(bindir)/vlhe.gtk $(bindir)/smf2wav \
-	$(datadir)/vlhe-init $(datadir)/vlhe-account $(datadir)/vlhe-help.txt \
-	$(datadir)/tools/sysinfo-vlhe \
+	$(datadir)/vlhe-init $(datadir)/vlhe-account $(datadir)/vlhe-login-hook \
+	$(datadir)/vlhe-help.txt \
+	$(datadir)/tools/sysinfo-vlhe $(datadir)/tools/synthcost $(datadir)/measure.mid \
+	$(datadir)/bench.sf2 $(datadir)/bench-128.mid $(datadir)/bench-64.mid \
+	$(datadir)/bench-32.mid $(datadir)/bench-16.mid \
 	$(mandir)/man1/vlhe.1 $(mandir)/man1/vlhe.gtk.1 $(mandir)/man1/smf2wav.1 \
 	$(mandir)/man1/sysinfo-vlhe.1 $(mandir)/man5/vlhe.conf.5 \
 	$(mandir)/man8/setup-vlhe.8 $(mandir)/man8/vsoundd.8 \
@@ -592,8 +601,15 @@ install: install-guard all $(B)/setup-vlhe
 	$(INSTALL) -m 755 $(B)/smf2wav $(DESTDIR)$(bindir)/smf2wav
 	$(INSTALL) -m 755 scripts/vlhe-init $(DESTDIR)$(datadir)/vlhe-init
 	$(INSTALL) -m 755 scripts/vlhe-account $(DESTDIR)$(datadir)/vlhe-account
+	$(INSTALL) -m 755 scripts/vlhe-login-hook $(DESTDIR)$(datadir)/vlhe-login-hook
 	$(INSTALL) -d $(DESTDIR)$(datadir)/tools
 	$(INSTALL) -m 755 $(B)/sysinfo-vlhe$(X) $(DESTDIR)$(datadir)/tools/sysinfo-vlhe
+	@# THE MEASURING PIECES - `vlhe measure', design/54 G25: the daemon's
+	@# own cost instrument and the 23-second test piece it renders.
+	$(INSTALL) -m 755 $(B)/synthcost $(DESTDIR)$(datadir)/tools/synthcost
+	$(INSTALL) -m 644 data/measure.mid $(DESTDIR)$(datadir)/measure.mid
+	$(INSTALL) -m 644 data/bench.sf2 data/bench-128.mid data/bench-64.mid \
+	    data/bench-32.mid data/bench-16.mid $(DESTDIR)$(datadir)
 	$(INSTALL) -d $(DESTDIR)$(mandir)/man1 $(DESTDIR)$(mandir)/man5 \
 	    $(DESTDIR)$(mandir)/man8
 	$(INSTALL) -m 644 man/vlhe.1 man/vlhe.gtk.1 man/smf2wav.1 \
@@ -970,7 +986,12 @@ install-boot: boot-guard
 	    rm -f $(DESTDIR)/etc/$$l; \
 	    ln -s ../init.d/vlhe $(DESTDIR)/etc/$$l && echo "  /etc/$$l"; \
 	done
-	@echo "VLHE starts at the next boot. make uninstall-boot takes it out."
+	@# THE LOGIN HOOK - design/58 2b: `vlhe login' as each user logs in,
+	@# from /etc/X11/Xsession and /etc/profile. The script edits only its
+	@# own marked lines; uninstall-boot takes them out again.
+	@sh scripts/vlhe-login-hook install $(bindir) "$(DESTDIR)"
+	@echo "VLHE starts at the next boot, and each login sends the user's own"
+	@echo "settings to it. make uninstall-boot takes both out."
 
 uninstall-boot: boot-guard
 	@for l in $(BOOT_LINKS) $(RH_BOOT_LINKS); do \
@@ -989,8 +1010,9 @@ uninstall-boot: boot-guard
 	        fi; \
 	    fi; \
 	done
-	@echo "VLHE no longer starts at boot. A running VLHE is still loaded;"
-	@echo "vlhe apply -u unloads it."
+	@sh scripts/vlhe-login-hook remove $(bindir) "$(DESTDIR)"
+	@echo "VLHE no longer starts at boot, and logins no longer send settings"
+	@echo "to it. A running VLHE is still loaded; vlhe apply -u unloads it."
 
 # deb - VLHE'S DEBIAN PACKAGES, BUILT ON A COREL MACHINE - 2026-10-05.
 #
